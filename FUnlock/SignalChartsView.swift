@@ -76,12 +76,28 @@ struct SignalChartView: View {
             }
 
             ForEach(plotted) { sample in
+                AreaMark(
+                    x: .value("时间", sample.timestamp),
+                    yStart: .value("基线", -100),
+                    yEnd: .value("Kalman", sample.kalmanEstimate)
+                )
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color.accentColor.opacity(0.16), Color.accentColor.opacity(0.0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .interpolationMethod(.catmullRom)
+            }
+
+            ForEach(plotted) { sample in
                 LineMark(
                     x: .value("时间", sample.timestamp),
                     y: .value("Kalman", sample.kalmanEstimate),
                     series: .value("类型", "Kalman")
                 )
-                .foregroundStyle(.blue)
+                .foregroundStyle(Color.accentColor)
                 .interpolationMethod(.catmullRom)
                 .lineStyle(StrokeStyle(lineWidth: 2))
             }
@@ -211,6 +227,13 @@ struct SlopeChartView: View {
 
 /// 统计口径：只计成功事件（解锁=category.unlock 且 outcome.success，锁定同理）
 enum StatsCalculator {
+    /// 固定口径：每次无感解锁按 5 秒手动解锁耗时估算
+    static let secondsSavedPerUnlock = 5
+
+    static func estimatedSavedSeconds(unlocks: Int) -> Int {
+        max(0, unlocks) * secondsSavedPerUnlock
+    }
+
     static func todayUnlocks(_ events: [DecisionEvent], now: Date = Date(), calendar: Calendar = .current) -> Int {
         events.filter { $0.category == .unlock && $0.outcome == .success
             && calendar.isDate($0.timestamp, inSameDayAs: now) }.count

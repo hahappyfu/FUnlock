@@ -9,6 +9,7 @@ import SwiftUI
 import Combine
 import CoreBluetooth
 import CoreGraphics
+import FUnlockCore
 
 // MARK: - 输入活动监听
 
@@ -176,6 +177,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var settingsWindow: NSWindow!
     private var popover: NSPopover?
+    private var popoverHosting: NSHostingController<MenuBarPopoverView>?
 
     /// 状态栏图标离散态（unlocked / connected / disconnected）：
     /// updateRSSI 每次快轮询采样都会调用 updateStatusBarIcon，但可视态只在离散档位间切换，
@@ -271,8 +273,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    static let bluetoothPowerWarnNotificationID = "funlock-bt-power-warn"
+
+    /// 判断当前是否应当发出蓝牙关闭告警：
+    /// - 系统处于休眠态（`.sleeping`）时，macOS 会正常下电蓝牙控制器，不得误报；
+    /// - 仅当底层蓝牙仍处于 `.poweredOff` 时才告警，避免异步派发到主线程时蓝牙已恢复仍提示陈旧状态。
+    nonisolated static func shouldWarnBluetoothPowerOff(
+        systemState: SystemPowerState,
+        bluetoothState: CBManagerState
+    ) -> Bool {
+        systemState != .sleeping && bluetoothState == .poweredOff
+    }
+
     @MainActor func bluetoothPowerWarn() {
-        UIHelper.errorModal(t("bluetooth_power_warn"))
+        let systemState = manager?.state.system ?? .awake
+        let btState = fun.centralMgr?.state ?? .unknown
+        guard Self.shouldWarnBluetoothPowerOff(systemState: systemState, bluetoothState: btState) else {
+            AppLog.info(.ble, "bluetoothPowerWarnSuppressed", [
+                ("system", "\(systemState)"),
+                ("btState", "\(btState.rawValue)")
+            ])
+            return
+        }
+        // 使用非阻塞系统通知替代模态 NSAlert.runModal()：
+        // 阻塞主线程会导致休眠/唤醒事件队列卡死、Dock 图标滞留、以及暗唤醒期间反复排队弹窗。
+        let content = UNMutableNotificationContent()
+        content.title = "FUnlock"
+        content.body = t("bluetooth_power_warn")
+        let req = UNNotificationRequest(
+            identifier: Self.bluetoothPowerWarnNotificationID,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    @MainActor func bluetoothPowerRecovered() {
+        UNUserNotificationCenter.current()
+            .removeDeliveredNotifications(withIdentifiers: [Self.bluetoothPowerWarnNotificationID])
     }
 
     @MainActor func onDeviceApproached() {
@@ -507,6 +545,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         setupStatusBarAndMenu()
         setupNotificationSubscriptions()
         setupPermissionsAndPrivileges()
+        // 临时暂停过期对账 + Wi-Fi 场景自动切换（事件驱动）
+        manager.reconcilePauseState()
+        ProfileAutoSwitcher.shared.start(manager: manager)
     }
 
     /// 从 UserDefaults 恢复 BLE 设置到 fun（manager init 会再同步一次）
@@ -563,9 +604,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             button.toolTip = "FUnlock"
         }
 
-        let hosting = NSHostingController(rootView: MenuBarPopoverView(manager: manager, fun: fun) { [weak self] action in
-            self?.handleMenuBarAction(action)
-        })
+        let hosting = NSHostingController(rootView: MenuBarPopoverView(
+            manager: manager,
+            fun: fun,
+            onAction: { [weak self] action in self?.handleMenuBarAction(action) },
+            onResizeRequest: { [weak self] in self?.resizePopoverToFit() }
+        ))
+        popoverHosting = hosting
         if #available(macOS 13.0, *) { hosting.sizingOptions = .preferredContentSize }
         let popover = NSPopover()
         popover.contentViewController = hosting
@@ -607,18 +652,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    /// 内容高度变化（暂停选项展开 / 恢复）时平滑跟随
+    @MainActor private func resizePopoverToFit() {
+        guard let popover, popover.isShown,
+              let hosting = popover.contentViewController else { return }
+        hosting.view.layoutSubtreeIfNeeded()
+        let fit = hosting.view.fittingSize
+        let height = fit.height > 100 ? fit.height : 360
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.allowsImplicitAnimation = true
+            popover.contentSize = NSSize(width: 282, height: height)
+        }
+    }
+
     @MainActor private func handleMenuBarAction(_ action: MenuBarAction) {
-        // 点击 Popover 任一动作后先收起弹窗（checkUpdate 需要留在界面展示进度，不在此列）
+        // 点击 Popover 任一动作后先收起弹窗；退出无需收起
         switch action {
-        case .openSettings, .changePassword, .lockNow, .showStats:
+        case .openSettings, .lockNow, .showStats:
             closeMenuBarPopover()
-        case .checkUpdate, .quit:
+        case .quit:
             break
         }
         switch action {
         case .openSettings: toggleSettingsWindow(nil)
-        case .changePassword: changePassword()
-        case .checkUpdate: checkForUpdates()
         case .lockNow: lockNow()
         case .showStats: showStats()
         case .quit: quitApp()
@@ -649,13 +706,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             .store(in: &cancellables)
         nc.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.manager.onSystemWake(); self?.updateStatusBarIcon() }
+            .sink { [weak self] _ in self?.manager.onSystemWake(); self?.manager.reconcilePauseState(); self?.updateStatusBarIcon() }
             .store(in: &cancellables)
 
         let dnc = DistributedNotificationCenter.default
         dnc.publisher(for: NSNotification.Name("com.apple.screenIsUnlocked"))
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.manager.onUnlock(); self?.updateStatusBarIcon() }
+            .sink { [weak self] _ in self?.manager.onUnlock(); self?.manager.reconcilePauseState(); self?.updateStatusBarIcon() }
             .store(in: &cancellables)
         dnc.publisher(for: NSNotification.Name("com.apple.screenIsLocked"))
             .receive(on: DispatchQueue.main)
@@ -734,12 +791,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let hostingVC = NSHostingController(rootView: dashboard)
         settingsWindow = NSWindow(contentViewController: hostingVC)
         settingsWindow.title = "FUnlock"
-        settingsWindow.styleMask = [.titled, .closable, .resizable]
-        // 精密仪器风：原生不透明窗口，内容区由 FUnlockTheme.Surface.canvas 铺底
+        settingsWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        settingsWindow.titlebarAppearsTransparent = true
+        settingsWindow.toolbarStyle = .unified
         settingsWindow.isOpaque = true
         settingsWindow.backgroundColor = .windowBackgroundColor
-        settingsWindow.contentMinSize = NSSize(width: 560, height: 460)
-        settingsWindow.setContentSize(NSSize(width: 660, height: 580))
+        settingsWindow.contentMinSize = NSSize(width: 680, height: 520)
+        settingsWindow.setContentSize(NSSize(width: 780, height: 620))
         settingsWindow.isReleasedWhenClosed = false
         settingsWindow.delegate = self
         settingsWindow.center()

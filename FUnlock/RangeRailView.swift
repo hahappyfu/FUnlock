@@ -1,6 +1,5 @@
 // RangeRailView.swift
-// 交互式距离标尺：单根 -95…-30 dBm 校准轨道 + 双拖拽手柄 + 2×2 精密步进器 + 图例 + 脏态应用栏
-// 规格：docs/superpowers/specs/2026-11-24-precision-instrument-ui-redesign-spec.md §5
+// 交互式距离标尺：单根 -95…-30 dBm 校准轨道 + 刻度标尺 + 双拖拽手柄 + 2×2 组合步进器 + 应用栏
 
 import SwiftUI
 
@@ -60,6 +59,7 @@ enum RangeRailGeometry {
 
 struct RangeRailView: View {
     var manager: FUnManager
+    var fun: FUn
 
     @State private var draftLock: Int
     @State private var draftUnlock: Int
@@ -73,12 +73,14 @@ struct RangeRailView: View {
 
     private enum Handle: Hashable { case lock, unlock }
 
-    private let railHeight: CGFloat = 46
-    private let trackHeight: CGFloat = 8
-    private let trackTop: CGFloat = 19
+    private let railHeight: CGFloat = 44
+    private let trackHeight: CGFloat = 12
+    private let trackTop: CGFloat = 16
+    private let scaleMarks: [Int] = [-95, -80, -65, -50, -30]
 
-    init(manager: FUnManager) {
+    init(manager: FUnManager, fun: FUn) {
         self.manager = manager
+        self.fun = fun
         let disabled = manager.unlockRSSI == FUn.UNLOCK_DISABLED
         let unlock = disabled ? min(manager.lockRSSI + lockUnlockDelayGap,
                                     SignalHysteresisEngine.rssiRange.upperBound)
@@ -91,9 +93,14 @@ struct RangeRailView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-            rail
+        VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
+            cardHeader
+            VStack(alignment: .leading, spacing: 6) {
+                rail
+                scaleAxis
+            }
             legend
+            Hairline()
             steppers
             Hairline()
             actionBar
@@ -105,7 +112,50 @@ struct RangeRailView: View {
         }
     }
 
-    // MARK: - 轨道
+    // MARK: - 标题与快捷采样
+
+    private var cardHeader: some View {
+        HStack(spacing: FUnlockTheme.Space.xs) {
+            Text(t("distance_threshold"))
+                .font(.headline)
+                .foregroundStyle(.primary)
+            Spacer(minLength: FUnlockTheme.Space.xs)
+            Button(t("overview_set_lock_here")) { setCurrentAsLock() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canQuickSet)
+            Button(t("overview_set_unlock_here")) { setCurrentAsUnlock() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canQuickSet)
+        }
+    }
+
+    private var canQuickSet: Bool {
+        manager.rssi != nil && !manager.isCalibrating
+    }
+
+    private var currentSmoothedRSSI: Int {
+        Int(fun.signalSnapshot().effectiveRSSI.rounded())
+    }
+
+    private func setCurrentAsUnlock() {
+        guard canQuickSet else { return }
+        let value = min(max(currentSmoothedRSSI, RangeRailGeometry.minRSSI + 1),
+                        RangeRailGeometry.maxRSSI)
+        manager.setUnlockRSSI(value)
+        syncFromStores()
+    }
+
+    private func setCurrentAsLock() {
+        guard canQuickSet else { return }
+        let value = min(max(currentSmoothedRSSI, RangeRailGeometry.minRSSI),
+                        RangeRailGeometry.maxRSSI - 1)
+        manager.setLockRSSI(value)
+        syncFromStores()
+    }
+
+    // MARK: - 校准轨道
 
     private var rail: some View {
         GeometryReader { geo in
@@ -114,7 +164,7 @@ struct RangeRailView: View {
                 track
                 zones(width: width)
                 offsetTicks(width: width)
-                needle(width: width)
+                liveSignalMarker(width: width)
                 lockHandle(width: width)
                 if unlockEnabled {
                     unlockHandle(width: width)
@@ -126,12 +176,12 @@ struct RangeRailView: View {
     }
 
     private var track: some View {
-        RoundedRectangle(cornerRadius: trackHeight / 2)
+        Capsule()
             .fill(FUnlockTheme.Surface.well.color)
             .frame(height: trackHeight)
             .overlay(
-                RoundedRectangle(cornerRadius: trackHeight / 2)
-                    .strokeBorder(FUnlockTheme.Surface.borderStrong.color, lineWidth: 1)
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
             .offset(y: trackTop)
     }
@@ -143,14 +193,14 @@ struct RangeRailView: View {
             : width
         return ZStack(alignment: .leading) {
             Rectangle()
-                .fill(FUnlockTheme.State.dangerFill.color.opacity(0.08))
+                .fill(FUnlockTheme.State.dangerFill.color.opacity(0.18))
                 .frame(width: lockX, height: trackHeight)
             Rectangle()
-                .fill(FUnlockTheme.State.amberFill.color.opacity(0.12))
+                .fill(FUnlockTheme.State.amberFill.color.opacity(0.20))
                 .frame(width: max(unlockX - lockX, 0), height: trackHeight)
                 .offset(x: lockX)
             Rectangle()
-                .fill(FUnlockTheme.State.safeFill.color.opacity(0.08))
+                .fill(FUnlockTheme.State.safeFill.color.opacity(0.20))
                 .frame(width: max(width - unlockX, 0), height: trackHeight)
                 .offset(x: unlockX)
         }
@@ -160,12 +210,12 @@ struct RangeRailView: View {
         .allowsHitTesting(false)
     }
 
-    /// 唤醒提前 / 预解锁触发刻度：两套虚线样式区分，不在轨道上叠文字
+    /// 唤醒提前 / 预解锁触发刻度：两条轻细虚线
     private func offsetTicks(width: CGFloat) -> some View {
         Group {
             if unlockEnabled {
-                tick(width: width, value: draftUnlock - draftWake, dash: [4, 3])
-                tick(width: width, value: draftUnlock - draftPre, dash: [1, 3])
+                tick(width: width, value: draftUnlock - draftWake, dash: [3, 2])
+                tick(width: width, value: draftUnlock - draftPre, dash: [1, 2])
             }
         }
         .allowsHitTesting(false)
@@ -174,26 +224,49 @@ struct RangeRailView: View {
     private func tick(width: CGFloat, value: Int, dash: [CGFloat]) -> some View {
         let x = RangeRailGeometry.position(forRSSI: value, width: width)
         return Path { path in
-            path.move(to: CGPoint(x: x, y: trackTop - 4))
-            path.addLine(to: CGPoint(x: x, y: trackTop + trackHeight + 4))
+            path.move(to: CGPoint(x: x, y: trackTop - 3))
+            path.addLine(to: CGPoint(x: x, y: trackTop + trackHeight + 3))
         }
-        .stroke(FUnlockTheme.Text.tertiary.color, style: StrokeStyle(lineWidth: 1, dash: dash))
+        .stroke(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: dash))
     }
 
-    private func needle(width: CGFloat) -> some View {
-        Group {
-            if let rssi = manager.rssi, rssi >= RangeRailGeometry.minRSSI - 5 {
-                let x = RangeRailGeometry.position(forRSSI: rssi, width: width)
-                Rectangle()
-                    .fill(FUnlockTheme.Text.primary.color)
-                    .frame(width: 2, height: trackHeight + 12)
-                    .position(x: x, y: trackTop + trackHeight / 2)
+    /// 统一实时平滑信号标针（替代旧版重叠的黑线+蓝点）
+    @ViewBuilder
+    private func liveSignalMarker(width: CGFloat) -> some View {
+        if manager.rssi != nil {
+            let rssi = currentSmoothedRSSI
+            let x = RangeRailGeometry.position(forRSSI: rssi, width: width)
+            ZStack {
+                Capsule()
+                    .fill(FUnlockTheme.Accent.base.color)
+                    .frame(width: 2.5, height: trackHeight + 10)
+                Circle()
+                    .fill(FUnlockTheme.Accent.base.color)
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(FUnlockTheme.Surface.card.color, lineWidth: 2))
+            }
+            .position(x: x, y: trackTop + trackHeight / 2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// 底部刻度标尺（-95 … -30 dBm）
+    private var scaleAxis: some View {
+        HStack {
+            ForEach(scaleMarks, id: \.self) { mark in
+                Text("\(mark)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                if mark != scaleMarks.last {
+                    Spacer(minLength: 0)
+                }
             }
         }
-        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
-    // MARK: - 手柄
+    // MARK: - 拖拽手柄
 
     private func lockHandle(width: CGFloat) -> some View {
         let x = RangeRailGeometry.position(forRSSI: draftLock, width: width)
@@ -211,17 +284,23 @@ struct RangeRailView: View {
                         label: String, width: CGFloat) -> some View {
         Capsule()
             .fill(color)
-            .frame(width: 14, height: 20)
+            .frame(width: 14, height: 24)
+            .overlay(
+                Capsule()
+                    .fill(Color.white.opacity(0.75))
+                    .frame(width: 2, height: 8)
+            )
             .overlay(
                 Capsule().strokeBorder(FUnlockTheme.Surface.card.color, lineWidth: 2)
             )
+            .shadow(color: Color.black.opacity(0.18), radius: 3, x: 0, y: 1)
             .overlay(
                 Capsule()
                     .strokeBorder(focusedHandle == id ? FUnlockTheme.Accent.base.color : .clear,
                                   lineWidth: 2)
                     .padding(-3)
             )
-            .frame(width: 24, height: 32)
+            .frame(width: 26, height: 34)
             .contentShape(Rectangle())
             .position(x: x, y: trackTop + trackHeight / 2)
             .gesture(dragGesture(id, width: width))
@@ -305,47 +384,47 @@ struct RangeRailView: View {
     // MARK: - 图例
 
     private var legend: some View {
-        HStack(spacing: FUnlockTheme.Space.sm) {
+        HStack(spacing: FUnlockTheme.Space.md) {
             legendItem(color: FUnlockTheme.State.dangerFill.color, text: t("lock"))
             legendItem(color: FUnlockTheme.State.amberFill.color, text: t("hysteresis_band"))
             legendItem(color: FUnlockTheme.State.safeFill.color, text: t("unlock"))
-            HStack(spacing: 4) {
-                Rectangle()
-                    .fill(FUnlockTheme.Text.primary.color)
-                    .frame(width: 2, height: 10)
-                Text(manager.rssi.map { "\($0) dBm" } ?? "-- dBm")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            }
             Spacer(minLength: 0)
-            if unlockEnabled && RangeRailGeometry.isBufferNarrow(lock: draftLock, unlock: draftUnlock) {
-                Label("\(RangeRailGeometry.hysteresisGap(lock: draftLock, unlock: draftUnlock)) dB",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(FUnlockTheme.State.dangerText.color)
-                    .help(t("hysteresis_band"))
+            if unlockEnabled {
+                let gap = RangeRailGeometry.hysteresisGap(lock: draftLock, unlock: draftUnlock)
+                let narrow = RangeRailGeometry.isBufferNarrow(lock: draftLock, unlock: draftUnlock)
+                HStack(spacing: 4) {
+                    if narrow {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                    }
+                    Text("\(gap) dB")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(narrow ? FUnlockTheme.State.dangerText.color : .secondary)
+                }
+                .help(t("hysteresis_band"))
             }
         }
-        .font(.caption2)
+        .font(.caption)
     }
 
     private func legendItem(color: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            RoundedRectangle(cornerRadius: 2)
+        HStack(spacing: 5) {
+            Circle()
                 .fill(color)
-                .frame(width: 8, height: 8)
+                .frame(width: 7, height: 7)
             Text(text)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                .foregroundStyle(.secondary)
         }
     }
 
-    // MARK: - 步进器
+    // MARK: - 2×2 组合步进器
 
     private var steppers: some View {
         LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading),
                             GridItem(.flexible(), alignment: .leading)],
                   alignment: .leading,
-                  spacing: FUnlockTheme.Space.sm) {
+                  spacing: FUnlockTheme.Space.md) {
             stepperCell(title: t("lock"), value: draftLock,
                         range: RangeRailGeometry.minRSSI...(-31), unit: "dBm") { next in
                 setValue(.lock, to: next)
@@ -375,31 +454,50 @@ struct RangeRailView: View {
     private func stepperCell(title: String, value: Int, range: ClosedRange<Int>,
                              unit: String, detail: String? = nil,
                              onSet: @escaping (Int) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            HStack(spacing: 4) {
-                stepButton("minus") { onSet(max(value - 1, range.lowerBound)) }
-                TextField("", value: Binding(
-                    get: { value },
-                    set: { onSet(min(max($0, range.lowerBound), range.upperBound)) }
-                ), format: .number)
-                    .textFieldStyle(.plain)
-                    .multilineTextAlignment(.trailing)
-                    .font(.body.monospacedDigit())
-                    .frame(width: 52)
-                    .precisionField()
-                    .accessibilityLabel(Text(title + " dBm"))
-                stepButton("plus") { onSet(min(value + 1, range.upperBound)) }
-                Text(unit)
-                    .font(.caption2)
-                    .foregroundStyle(FUnlockTheme.Text.tertiary.color)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if let detail {
+                    Text(detail)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
             }
-            if let detail {
-                Text(detail)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(FUnlockTheme.Text.tertiary.color)
+            HStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    stepButton("minus") { onSet(max(value - 1, range.lowerBound)) }
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 1, height: 16)
+                    TextField("", value: Binding(
+                        get: { value },
+                        set: { onSet(min(max($0, range.lowerBound), range.upperBound)) }
+                    ), format: .number)
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.center)
+                        .font(.callout.monospacedDigit().weight(.medium))
+                        .frame(width: 48)
+                        .accessibilityLabel(Text(title + " \(unit)"))
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 1, height: 16)
+                    stepButton("plus") { onSet(min(value + 1, range.upperBound)) }
+                }
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm, style: .continuous)
+                        .fill(FUnlockTheme.Surface.well.color)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                Text(unit)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
         }
     }
@@ -407,37 +505,27 @@ struct RangeRailView: View {
     private func stepButton(_ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                .frame(width: 22, height: 24)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 26)
                 .contentShape(Rectangle())
-                .background(
-                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm)
-                        .fill(FUnlockTheme.Surface.well.color)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm)
-                        .strokeBorder(FUnlockTheme.Surface.border.color, lineWidth: 1)
-                )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(symbol == "plus" ? "+" : "−"))
     }
 
     private var disabledUnlockCell: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(t("unlock"))
-                .font(.caption)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            HStack(spacing: 6) {
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
                 Text(t("disabled"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(FUnlockTheme.Surface.well.color))
-                    .overlay(Capsule().strokeBorder(FUnlockTheme.Surface.borderStrong.color, lineWidth: 1))
-                InstrumentButton(title: t("enabled"), kind: .secondary, action: enableUnlock)
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
+                Button(t("enabled"), action: enableUnlock)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
     }
@@ -450,19 +538,26 @@ struct RangeRailView: View {
         lockUserModified = false
     }
 
-    // MARK: - 脏态应用栏
+    // MARK: - 应用栏
 
     private var actionBar: some View {
         HStack(spacing: FUnlockTheme.Space.xs) {
-            Text(t("distance_threshold"))
-                .font(.caption)
-                .foregroundStyle(FUnlockTheme.Text.tertiary.color)
             Spacer(minLength: 0)
-            InstrumentButton(title: t("rail_revert"), kind: .ghost, isEnabled: !isApplied,
-                             action: revert)
-            InstrumentButton(title: isApplied ? t("applied") : t("apply_thresholds"),
-                             systemImage: isApplied ? "checkmark" : nil,
-                             kind: .primary, isEnabled: !isApplied, action: apply)
+            if !isApplied {
+                Button(t("rail_revert"), action: revert)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+            }
+            Button(action: apply) {
+                if isApplied {
+                    Label(t("applied"), systemImage: "checkmark")
+                } else {
+                    Text(t("apply_thresholds"))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(isApplied)
         }
     }
 

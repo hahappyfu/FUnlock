@@ -200,6 +200,14 @@ class StatsCalculatorTests: XCTestCase {
         XCTAssertEqual(StatsCalculator.thisWeekUnlocks(events, now: now, calendar: calendar), 1,
                        "本周解锁只计成功")
     }
+
+    func testEstimatedSavedSecondsUsesFixedFiveSecondCaliber() {
+        XCTAssertEqual(StatsCalculator.secondsSavedPerUnlock, 5)
+        XCTAssertEqual(StatsCalculator.estimatedSavedSeconds(unlocks: 0), 0)
+        XCTAssertEqual(StatsCalculator.estimatedSavedSeconds(unlocks: 3), 15)
+        XCTAssertEqual(StatsCalculator.estimatedSavedSeconds(unlocks: -4), 0,
+                       "负值按 0 计，不得产生负收益")
+    }
 }
 
 // MARK: - 配置文件导入导出
@@ -710,5 +718,211 @@ final class SecurityServicePasswordValidationTests: XCTestCase {
         XCTAssertFalse(SecurityService.shouldAcceptPassword(""))
         XCTAssertTrue(SecurityService.shouldAcceptPassword("x"))
         XCTAssertTrue(SecurityService.shouldAcceptPassword("  "))
+    }
+}
+
+// MARK: - Phase 3：临时暂停
+
+@MainActor
+final class TemporaryPauseTests: XCTestCase {
+    private var manager: FUnManager!
+    private var now = Date(timeIntervalSince1970: 1_700_000_000)
+    private var snapshot: ConfigKeySnapshot!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        snapshot = ConfigKeySnapshot(keys: ["enabled", "pauseMode", "pauseUntil"])
+        ConfigStore.shared.set(true, forKey: "enabled")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseMode")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseUntil")
+        manager = FUnManager(fun: FUn(), nowProvider: { [weak self] in self?.now ?? Date() })
+    }
+
+    override func tearDown() async throws {
+        manager?.resumeFromPause()
+        manager = nil
+        snapshot?.restore()
+        try await super.tearDown()
+    }
+
+    func testPauseHourDisablesAndSchedulesOneHour() {
+        manager.pauseTemporarily(.hour)
+        XCTAssertTrue(manager.isTemporarilyPaused)
+        XCTAssertEqual(manager.temporaryPauseMode, .hour)
+        XCTAssertEqual(manager.temporaryPauseUntil, now.addingTimeInterval(3600))
+        XCTAssertFalse(ConfigStore.shared.bool(forKey: "enabled", default: true))
+    }
+
+    func testPauseTodayRunsUntilNextMidnight() {
+        manager.pauseTemporarily(.today)
+        let expected = Calendar.current.nextDate(
+            after: now,
+            matching: DateComponents(hour: 0, minute: 0, second: 0),
+            matchingPolicy: .nextTime)
+        XCTAssertEqual(manager.temporaryPauseUntil, expected)
+    }
+
+    func testReconcileExpiresTimedPause() {
+        manager.pauseTemporarily(.hour)
+        now = now.addingTimeInterval(3601)
+        manager.reconcilePauseState()
+        XCTAssertFalse(manager.isTemporarilyPaused)
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "enabled", default: true))
+    }
+
+    func testUntilLockClearsOnLockTransition() {
+        manager.pauseTemporarily(.untilLock)
+        XCTAssertTrue(manager.isTemporarilyPaused)
+        manager.handlePauseOnLockTransition()
+        XCTAssertFalse(manager.isTemporarilyPaused)
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "enabled", default: true))
+    }
+
+    func testMasterSwitchEnabledClearsPause() {
+        manager.pauseTemporarily(.hour)
+        ConfigStore.shared.set(true, forKey: "enabled")
+        manager.reconcilePauseState()
+        XCTAssertFalse(manager.isTemporarilyPaused)
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "enabled", default: true))
+    }
+}
+
+// MARK: - Phase 3：档位 Wi-Fi 绑定
+
+@MainActor
+final class ProfileSSIDBindingTests: XCTestCase {
+    private var profileManager: ProfileManager!
+    private var snapshot: ConfigKeySnapshot!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        snapshot = ConfigKeySnapshot(keys: ["profiles", "activeProfileID"])
+        ConfigStore.shared.defaults.removeObject(forKey: "profiles")
+        ConfigStore.shared.defaults.removeObject(forKey: "activeProfileID")
+        profileManager = ProfileManager()
+    }
+
+    override func tearDown() async throws {
+        profileManager = nil
+        snapshot?.restore()
+        try await super.tearDown()
+    }
+
+    private func profile(_ id: String, _ name: String, lock: Int) -> Profile {
+        Profile(id: id, name: name, lockRSSI: lock, unlockRSSI: -60, enabled: true)
+    }
+
+    func testOldJSONWithoutNewFieldsDecodesWithDefaults() {
+        let json = "[{\"id\":\"a\",\"name\":\"家\",\"lockRSSI\":-70,\"unlockRSSI\":-60,\"enabled\":true}]"
+        guard let stats = profileManager.importFrom(json: json) else {
+            return XCTFail("旧 JSON 应可导入")
+        }
+        XCTAssertEqual(stats.added, 1)
+        let imported = profileManager.profiles.first { $0.id == "a" }
+        XCTAssertNil(imported?.ssid, "缺失 ssid 字段应解码为 nil")
+        XCTAssertEqual(imported?.pauseWhenMatched, false, "缺失 pauseWhenMatched 应默认 false")
+    }
+
+    func testSSIDBindingIsUniqueAcrossProfiles() {
+        profileManager.addProfile(profile("a", "A", lock: -70))
+        profileManager.addProfile(profile("b", "B", lock: -75))
+        profileManager.setSSIDBinding(profileID: "a", ssid: "Home-5G", pauseWhenMatched: false)
+        profileManager.setSSIDBinding(profileID: "b", ssid: "Home-5G", pauseWhenMatched: true)
+        XCTAssertNil(profileManager.profiles.first { $0.id == "a" }?.ssid,
+                     "同一 SSID 只允许一个档位绑定")
+        XCTAssertEqual(profileManager.profiles.first { $0.id == "b" }?.ssid, "Home-5G")
+        XCTAssertEqual(profileManager.profiles.first { $0.id == "b" }?.pauseWhenMatched, true)
+        XCTAssertEqual(profileManager.profile(boundToSSID: "Home-5G")?.id, "b")
+    }
+
+    func testBindingRoundTripsThroughExportImport() {
+        profileManager.addProfile(profile("a", "A", lock: -70))
+        profileManager.setSSIDBinding(profileID: "a", ssid: "Office", pauseWhenMatched: false)
+        guard let json = profileManager.exportJSON() else { return XCTFail("导出应成功") }
+        ConfigStore.shared.defaults.removeObject(forKey: "profiles")
+        let fresh = ProfileManager()
+        XCTAssertNotNil(fresh.importFrom(json: json))
+        let imported = fresh.profiles.first { $0.id == "a" }
+        XCTAssertEqual(imported?.ssid, "Office")
+        XCTAssertEqual(imported?.pauseWhenMatched, false)
+    }
+}
+
+// MARK: - Phase 3：SSID 自动切换与手动覆盖
+
+@MainActor
+final class ProfileAutoSwitcherTests: XCTestCase {
+    private var switcher: ProfileAutoSwitcher!
+    private var manager: FUnManager!
+    private var snapshot: ConfigKeySnapshot!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        snapshot = ConfigKeySnapshot(keys: ["profiles", "activeProfileID", "pauseOnWiFi", "pauseOnWiFiSSID",
+                                         "unlockRSSI", "lockRSSI"])
+        ConfigStore.shared.defaults.removeObject(forKey: "profiles")
+        ConfigStore.shared.defaults.removeObject(forKey: "activeProfileID")
+        ConfigStore.shared.set(false, forKey: "pauseOnWiFi")
+        ConfigStore.shared.set("", forKey: "pauseOnWiFiSSID")
+
+        let pm = ProfileManager.shared
+        pm.profiles = [.default]
+        pm.activeProfileID = "default"
+        pm.addProfile(Profile(id: "home", name: "Home", lockRSSI: -70, unlockRSSI: -60, enabled: true))
+        pm.setSSIDBinding(profileID: "home", ssid: "Home-5G", pauseWhenMatched: false)
+        pm.addProfile(Profile(id: "pause", name: "Pause", lockRSSI: -80, unlockRSSI: -60, enabled: true))
+        pm.setSSIDBinding(profileID: "pause", ssid: "Office", pauseWhenMatched: true)
+
+        manager = FUnManager(fun: FUn())
+        switcher = ProfileAutoSwitcher()
+        switcher.attachForTesting(manager: manager)
+    }
+
+    override func tearDown() async throws {
+        switcher?.resetForTesting()
+        switcher = nil
+        manager = nil
+        snapshot?.restore()
+        ProfileManager.shared.profiles = [.default]
+        ProfileManager.shared.activeProfileID = "default"
+        try await super.tearDown()
+    }
+
+    func testMatchingSSIDSwitchesProfile() {
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertEqual(ProfileManager.shared.activeProfileID, "home")
+        XCTAssertEqual(manager.lockRSSI, -70)
+        XCTAssertEqual(manager.unlockRSSI, -60)
+    }
+
+    func testPauseBindingEngagesAndReleasesLegacyWiFiGate() {
+        switcher.handleSSIDChange("Office")
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "pauseOnWiFi"))
+        XCTAssertEqual(ConfigStore.shared.string(forKey: "pauseOnWiFiSSID"), "Office")
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertFalse(ConfigStore.shared.bool(forKey: "pauseOnWiFi"),
+                       "离开暂停 SSID 后应恢复原暂停键")
+    }
+
+    func testManualSelectionHoldsUntilSSIDChanges() {
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertEqual(ProfileManager.shared.activeProfileID, "home")
+
+        ProfileManager.shared.setActive("default")
+        switcher.noteManualSelection()
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertEqual(ProfileManager.shared.activeProfileID, "default",
+                       "同一 SSID 下手动覆盖不得被自动切回")
+
+        switcher.handleSSIDChange("Other-Net")
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertEqual(ProfileManager.shared.activeProfileID, "home",
+                       "SSID 真正变化后手动覆盖失效")
+    }
+
+    func testCalibrationSkipsAutoSwitch() {
+        manager.isCalibrating = true
+        switcher.handleSSIDChange("Home-5G")
+        XCTAssertEqual(ProfileManager.shared.activeProfileID, "default")
     }
 }

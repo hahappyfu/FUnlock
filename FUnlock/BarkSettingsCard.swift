@@ -35,14 +35,12 @@ struct BarkSettingsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
             HStack(spacing: FUnlockTheme.Space.sm) {
-                IconTile(systemImage: "bell.badge.fill", tone: .neutral)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t("bark_settings_title"))
+                    Label(t("bark_settings_title"), systemImage: "bell.badge.fill")
                         .font(.body)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
                     Text(t("bark_settings_desc"))
                         .font(.caption)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: FUnlockTheme.Space.xs)
                 Toggle("", isOn: $barkNotify)
@@ -54,7 +52,7 @@ struct BarkSettingsCard: View {
             if barkNotify {
                 keyRow
                 serverRow
-                Hairline()
+                Divider()
                 testRow
                 if !testStateMessage.isEmpty {
                     Text(testStateMessage)
@@ -74,7 +72,7 @@ struct BarkSettingsCard: View {
                     .font(.body)
                 TextField(t("bark_key_placeholder"), text: $key)
                     .font(.body)
-                    .precisionField()
+                    .textFieldStyle(.roundedBorder)
             }
             if !key.isEmpty && !keyValid {
                 Text(t("bark_key_invalid"))
@@ -91,7 +89,7 @@ struct BarkSettingsCard: View {
                     .font(.body)
                 TextField(t("bark_server_placeholder"), text: $server)
                     .font(.body)
-                    .precisionField()
+                    .textFieldStyle(.roundedBorder)
             }
             if !normalizedServer.isEmpty && !serverValid {
                 Text(t("bark_server_https_only"))
@@ -103,8 +101,10 @@ struct BarkSettingsCard: View {
 
     private var testRow: some View {
         HStack(spacing: FUnlockTheme.Space.xs) {
-            InstrumentButton(title: t("bark_send_test"), kind: .secondary,
-                             isEnabled: !isTesting && keyValid && serverValid, action: runTest)
+            Button(t("bark_send_test")) { runTest() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isTesting || !keyValid || !serverValid)
             if isTesting {
                 ProgressView().controlSize(.small)
             }

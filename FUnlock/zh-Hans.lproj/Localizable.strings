@@ -413,3 +413,50 @@
 "keep_alive_while_present_desc" = "设备在附近且 15 分钟内有过操作时保持屏幕唤醒；超时或离场自动释放。";
 "prefer_native_watch_unlock" = "优先等待 Apple Watch 原生解锁";
 "prefer_native_watch_unlock_desc" = "先等待约 1.2 秒让手表原生解锁，未解锁再自动注入密码。";
+
+/* Phase 2: 原生页面 */
+"settings_section_runtime" = "运行与安全";
+"settings_section_proximity" = "靠近与解锁";
+"settings_section_locking" = "离开与锁定";
+"settings_section_notifications" = "通知与告警";
+"settings_intruded_hint" = "配对设备不在场却手动解锁 Mac 时，通过 iMessage / Bark 发送告警。";
+"settings_section_profiles" = "配置档与场景";
+"settings_section_wifi" = "Wi-Fi 联动";
+"settings_section_automation" = "事件与脚本";
+"settings_section_advanced" = "高级";
+"overview_set_unlock_here" = "当前位置设为解锁";
+"overview_set_lock_here" = "当前位置设为锁屏";
+"stats_guard_title" = "守护统计";
+"stats_estimated_saved" = "估算节省时间";
+"more_actions" = "更多操作";
+
+/* Phase 3: 暂停 / 档位绑定 / 自动化 */
+"pause_temporarily" = "临时暂停";
+"pause_active" = "已暂停";
+"pause_hour" = "暂停 1 小时";
+"pause_until_lock" = "直到下次锁屏";
+"pause_today" = "今天暂停";
+"resume_now" = "立即恢复";
+"pause_remaining" = "剩余";
+"scene_profile" = "场景";
+"profile_binding" = "Wi-Fi 绑定";
+"profile_not_bound" = "未绑定 Wi-Fi";
+"profile_bind_current_wifi" = "绑定当前 Wi-Fi";
+"profile_clear_binding" = "清除绑定";
+"profile_binding_action" = "连上该 Wi-Fi 时";
+"profile_action_switch" = "自动切换阈值";
+"profile_action_pause" = "自动暂停";
+"automation_actions" = "内置动作";
+"auto_mute_on_lock" = "锁屏自动静音";
+"auto_mute_on_lock_desc" = "锁屏时静音默认输出设备；仅当设备未变且仍由 FUnlock 静音时恢复。";
+"unlock_sound" = "解锁提示音";
+"unlock_sound_desc" = "解锁成功后播放一声轻提示音。";
+"shortcut_unlocked" = "解锁快捷指令";
+"shortcut_away" = "离开快捷指令";
+"shortcut_lost" = "失联快捷指令";
+"shortcut_intruded" = "异常解锁快捷指令";
+"shortcut_placeholder" = "快捷指令名称";
+"shortcut_verify" = "验证";
+"shortcut_found" = "已找到快捷指令";
+"shortcut_not_found" = "未找到快捷指令";
+"shortcut_hint" = "后台执行 /usr/bin/shortcuts，10 秒超时；名称需完全一致。";

@@ -1,5 +1,5 @@
 // OverviewView.swift
-// 总览仪表：信号仪表盘 + 设备绑定与切换 + 交互式距离标尺 + 校准入口
+// 总览：精密空间感知仪 + 交互式距离标尺（单屏完整呈现）
 
 import SwiftUI
 
@@ -17,27 +17,21 @@ struct OverviewView: View {
     @State private var showUnbindConfirm = false
     @State private var isDeviceListExpanded = false
 
-    /// 主读数是唯一允许使用 @ScaledMetric 的例外（规格 §2.6）
-    @ScaledMetric(relativeTo: .largeTitle) private var readoutSize: CGFloat = 30
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                header
+            VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
                 if manager.monitoredDeviceName == nil {
                     noDeviceCard
                 } else {
-                    signalCard
-                    FUnlockCard {
-                        RangeRailView(manager: manager)
-                    }
+                    spatialCard
+                    railCard
                 }
             }
-            .padding(.horizontal, FUnlockTheme.Space.md)
-            .padding(.top, FUnlockTheme.Space.sm)
-            .padding(.bottom, FUnlockTheme.Space.lg)
+            .padding(.horizontal, FUnlockTheme.Space.lg)
+            .padding(.top, FUnlockTheme.Space.md)
+            .padding(.bottom, FUnlockTheme.Space.xl)
         }
         .onDisappear { stopScan() }
         .onReceive(NotificationCenter.default.publisher(for: AppDelegate.stopDeviceDiscoveryNotification)) { _ in
@@ -46,9 +40,6 @@ struct OverviewView: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                 isDeviceListExpanded = false
             }
-        }
-        .onDisappear {
-            stopScan()
         }
         .alert(t("unbind_confirm_title"), isPresented: $showUnbindConfirm) {
             Button(t("ok"), role: .destructive) {
@@ -62,87 +53,175 @@ struct OverviewView: View {
         }
     }
 
-    // MARK: - 标题行
+    // MARK: - 精密空间感知仪（紧凑水平布局）
 
-    private var header: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
-            Text(t("overview"))
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(FUnlockTheme.Text.primary.color)
-            Spacer(minLength: FUnlockTheme.Space.xs)
-            InstrumentButton(title: t("calibration_wizard"), systemImage: "wand.and.stars",
-                             kind: .primary) {
-                showCalibration = true
-            }
-        }
-    }
+    private var spatialCard: some View {
+        FUnlockCard(padding: FUnlockTheme.Space.md, cornerRadius: FUnlockTheme.Radius.lg) {
+            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
+                HStack(alignment: .center, spacing: FUnlockTheme.Space.md) {
+                    radarEmblem
 
-    // MARK: - 信号主卡
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(manager.monitoredDeviceName ?? "")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
 
-    private var signalCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                gauge
-                HStack(spacing: 6) {
-                    Text(t("distance_scenario_label"))
-                        .font(.caption2)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    Circle()
-                        .fill(scenarioColor)
-                        .frame(width: 7, height: 7)
-                    Text(scenarioText)
-                        .font(.callout)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(presentationTone.fillColor)
+                                .frame(width: 7, height: 7)
+                            Text(scenarioText)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(presentationTone.textColor)
+                        }
+                    }
+
+                    Spacer(minLength: FUnlockTheme.Space.sm)
+
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(signalText)
+                                .font(.title3.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.primary)
+                            signalBars
+                        }
+                        HStack(spacing: 6) {
+                            Button(t("calibration_wizard"), systemImage: "wand.and.stars") {
+                                showCalibration = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            deviceMenu
+                        }
+                    }
                 }
-                Hairline()
-                deviceRow
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(Text("\(manager.monitoredDeviceName ?? ""), \(scenarioText), \(signalText)"))
+
                 if isDeviceListExpanded {
                     Hairline()
                     scanSection
                 }
+                if manager.isTemporarilyPaused {
+                    pausedRow
+                }
             }
         }
     }
 
-    private var gauge: some View {
+    /// 几何同心雷达徽标：克制精细的测距环，替代模糊光晕
+    private var radarEmblem: some View {
         ZStack {
             Circle()
-                .stroke(FUnlockTheme.Surface.well.color, lineWidth: 10)
-                .frame(width: 110, height: 110)
+                .strokeBorder(presentationTone.fillColor.opacity(0.14), lineWidth: 1)
+                .frame(width: 58, height: 58)
             Circle()
-                .trim(from: 0, to: signalStrength)
-                .stroke(signalColor, style: StrokeStyle(lineWidth: 10, lineCap: .round))
-                .frame(width: 110, height: 110)
-                .rotationEffect(.degrees(-90))
-                // 高频仪表盘数据：仅保留 0.1s 防闪烁过渡
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: signalStrength)
-
-            VStack(spacing: 2) {
-                Text(manager.rssi.map { "\($0)" } ?? "—")
-                    .font(.system(size: readoutSize, weight: .light, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text("dBm")
-                    .font(.caption)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            }
+                .strokeBorder(presentationTone.fillColor.opacity(0.26), lineWidth: 1)
+                .frame(width: 44, height: 44)
+            Circle()
+                .fill(presentationTone.fillColor.opacity(0.12))
+                .frame(width: 34, height: 34)
+            Image(systemName: deviceIconName(for: manager.monitoredDeviceName ?? ""))
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(presentationTone.textColor)
         }
-        .padding(.top, FUnlockTheme.Space.xs)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text("\(manager.rssi.map { "\($0)" } ?? "—") dBm, \(scenarioText)"))
+        .frame(width: 58, height: 58)
+        .accessibilityHidden(true)
     }
 
-    private var deviceRow: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
-            Label(manager.monitoredDeviceName ?? "", systemImage: deviceIconName(for: manager.monitoredDeviceName ?? ""))
-                .font(.body)
-                .foregroundStyle(FUnlockTheme.Text.primary.color)
-                .lineLimit(1)
-            Spacer(minLength: FUnlockTheme.Space.xs)
-            InstrumentButton(title: t("change_device"), kind: .secondary, action: toggleDeviceList)
-            InstrumentButton(title: t("unbind"), kind: .destructive) {
+    private var signalBars: some View {
+        let hasSignal = manager.rssi != nil
+        let count = hasSignal ? MenuBarPopoverView.signalBars(for: Double(manager.rssi ?? -100)) : 0
+        return HStack(alignment: .bottom, spacing: 2.5) {
+            ForEach(0..<5, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(i < count ? presentationTone.fillColor : Color.primary.opacity(0.12))
+                    .frame(width: 3.5, height: 5 + CGFloat(i) * 2.2)
+            }
+        }
+        .frame(height: 15, alignment: .bottom)
+        .accessibilityHidden(true)
+    }
+
+    private var presentationTone: StatusTone {
+        StatusPresentation.resolve(screen: manager.state.screen,
+                                   connected: manager.connected,
+                                   hasDevice: manager.monitoredDeviceName != nil).tone
+    }
+
+    // MARK: - 暂停提示条
+
+    private var pausedRow: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { _ in
+            HStack(spacing: FUnlockTheme.Space.xs) {
+                Image(systemName: "pause.circle.fill")
+                    .foregroundStyle(FUnlockTheme.State.amberText.color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("pause_active"))
+                        .font(.callout.weight(.medium))
+                    Text(pauseDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: FUnlockTheme.Space.xs)
+                Button(t("resume_now")) { manager.resumeFromPause() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                    .fill(FUnlockTheme.State.amberFill.color.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                    .strokeBorder(FUnlockTheme.State.amberFill.color.opacity(0.22), lineWidth: 1)
+            )
+        }
+    }
+
+    private var pauseDescription: String {
+        if manager.temporaryPauseMode == .untilLock { return t("pause_until_lock") }
+        guard let remaining = manager.pauseRemainingSeconds else { return t("pause_active") }
+        let duration = Duration.seconds(Int(remaining))
+            .formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+        return "\(t("pause_remaining")) \(duration)"
+    }
+
+    private var signalText: String {
+        manager.rssi.map { "\($0) dBm" } ?? "-- dBm"
+    }
+
+    /// 设备更多操作菜单：切换设备 / 取消配对
+    private var deviceMenu: some View {
+        Menu {
+            Button(t("change_device"), systemImage: "arrow.triangle.2.circlepath") {
+                toggleDeviceList()
+            }
+            Divider()
+            Button(t("unbind"), role: .destructive) {
                 showUnbindConfirm = true
             }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm, style: .continuous)
+                        .fill(FUnlockTheme.Surface.well.color)
+                )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(Text(t("more_actions")))
+    }
+
+    private var railCard: some View {
+        FUnlockCard(padding: FUnlockTheme.Space.md, cornerRadius: FUnlockTheme.Radius.lg) {
+            RangeRailView(manager: manager, fun: fun)
         }
     }
 
@@ -150,13 +229,15 @@ struct OverviewView: View {
     private var scanSection: some View {
         HStack(spacing: FUnlockTheme.Space.xs) {
             Text(t("select_device"))
-                .font(.subheadline)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
             Spacer(minLength: 0)
             if isScanning {
                 ProgressView().controlSize(.small)
             } else {
-                InstrumentButton(title: t("start_search"), kind: .secondary, action: startScan)
+                Button(t("start_search")) { startScan() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
         if !frozenDevices.isEmpty {
@@ -177,26 +258,38 @@ struct OverviewView: View {
     // MARK: - 未绑定设备引导
 
     private var noDeviceCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
+        FUnlockCard(padding: FUnlockTheme.Space.lg, cornerRadius: FUnlockTheme.Radius.lg) {
+            VStack(spacing: FUnlockTheme.Space.md) {
                 VStack(spacing: FUnlockTheme.Space.xs) {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.title2)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                    ZStack {
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                            .frame(width: 64, height: 64)
+                        Circle()
+                            .fill(FUnlockTheme.Surface.well.color)
+                            .frame(width: 44, height: 44)
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
                     Text(t("select_device"))
                         .font(.headline)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
+                        .padding(.top, 4)
                     Text(t("scan_hint"))
                         .font(.callout)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                     if isScanning {
                         ProgressView().controlSize(.small)
+                            .padding(.top, 4)
                     } else {
-                        InstrumentButton(title: t("start_search"), kind: .primary, action: startScan)
+                        Button(t("start_search")) { startScan() }
+                            .buttonStyle(.borderedProminent)
+                            .padding(.top, 4)
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, FUnlockTheme.Space.md)
+                .padding(.vertical, FUnlockTheme.Space.sm)
 
                 if !frozenDevices.isEmpty {
                     Hairline()
@@ -302,19 +395,6 @@ struct OverviewView: View {
     }
 
     private var scenarioText: String { t(scenarioLevel.textKey) }
-
-    private var scenarioColor: Color { scenarioLevel.color }
-
-    private var signalStrength: CGFloat {
-        guard let rssi = manager.rssi else { return 0 }
-        return min(max(CGFloat(rssi + 100) / 70.0, 0), 1)
-    }
-
-    private var signalColor: Color {
-        if signalStrength > 0.7 { return FUnlockTheme.State.safeFill.color }
-        if signalStrength > 0.4 { return FUnlockTheme.State.amberFill.color }
-        return FUnlockTheme.State.dangerFill.color
-    }
 }
 
 // MARK: - 设备行
@@ -329,17 +409,18 @@ private struct DeviceRowView: View {
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: FUnlockTheme.Space.xs) {
-                Image(systemName: "iphone")
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                Image(systemName: deviceIconName(for: device.name))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(device.name)
                         .font(.body)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     if let mac = device.macAddr {
                         Text(mac.replacingOccurrences(of: "-", with: ":").uppercased())
                             .font(.caption.monospaced())
-                            .foregroundStyle(FUnlockTheme.Text.tertiary.color)
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 Spacer(minLength: FUnlockTheme.Space.xs)
@@ -351,7 +432,7 @@ private struct DeviceRowView: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md)
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
                     .fill(isHovering ? FUnlockTheme.Surface.well.color : .clear)
             )
             .contentShape(Rectangle())

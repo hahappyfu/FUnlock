@@ -1,13 +1,13 @@
 // MenuBarPopover.swift
-// 状态栏菜单（NSPopover + SwiftUI）：精密仪器风信息卡 + 8 项快捷操作
-// 8 项功能 1:1 契约见 docs/superpowers/specs/2026-09-24-modern-observation-design.md 第 3 节
+// 状态栏菜单（NSPopover + SwiftUI）：原生材质状态卡 + 快捷操作
+// 功能契约见 docs/superpowers/specs/2026-09-24-modern-observation-design.md 第 3 节
 
 import SwiftUI
 
 // MARK: - 动作
 
 enum MenuBarAction {
-    case openSettings, changePassword, checkUpdate, lockNow, showStats, quit
+    case openSettings, lockNow, showStats, quit
 }
 
 // MARK: - 视图
@@ -16,10 +16,12 @@ struct MenuBarPopoverView: View {
     var manager: FUnManager
     var fun: FUn
     let onAction: (MenuBarAction) -> Void
+    var onResizeRequest: (() -> Void)? = nil
 
     @AppStorage("enabled", store: ConfigStore.shared.defaults) private var enabled = true
     @State private var updateStatus: UpdateStatus = .idle
     @State private var breathing = false
+    @State private var showPauseOptions = false
     /// 弹窗可见性：NSPopover 的 hosting view 常驻，靠 onAppear/onDisappear 区分开/关，
     /// 用于停掉离屏期间空转的无限动画
     @State private var popoverVisible = false
@@ -27,27 +29,40 @@ struct MenuBarPopoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum UpdateStatus: Equatable {
-        case idle, checking, downloading(Double), latest, failed
+        case idle, downloading(Double), ready, failed
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            updateBanner
+            if manager.isTemporarilyPaused {
+                pauseBanner
+            }
             statusCard
-            Hairline()
-            enableRow
-            Hairline()
+
+            VStack(spacing: 2) {
+                enableRow
+                pauseRow
+                sceneRow
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+
+            Hairline(inset: 10)
+
             actionRows
-            Hairline()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+
+            Hairline(inset: 10)
+
             quitRow
-                .padding(.bottom, 4)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
         }
-        .frame(width: 282)
-        .background(FUnlockTheme.Surface.card.color)
-        .clipShape(RoundedRectangle(cornerRadius: FUnlockTheme.Radius.lg))
-        .overlay(
-            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.lg)
-                .strokeBorder(FUnlockTheme.Surface.border.color, lineWidth: 1)
-        )
+        .frame(width: 304)
+        // 根视图透明：由 NSPopover 原生材质提供背景
+        .background(Color.clear)
         .onAppear {
             syncUpdateStatus()
             popoverVisible = true
@@ -70,13 +85,19 @@ struct MenuBarPopoverView: View {
         }
         .onChange(of: manager.updateState) { _, _ in syncUpdateStatus() }
         .onChange(of: reduceMotion) { _, _ in syncBreathing(visible: popoverVisible) }
+        .onChange(of: manager.isTemporarilyPaused) { _, _ in notifyResize() }
+        .onChange(of: enabled) { _, isOn in
+            // 用户手动把总开关切回 true：同步清除暂停
+            if isOn { manager.resumeFromPause() }
+            notifyResize()
+        }
     }
 
     /// 下载器状态同步到 5 态状态机（onAppear 恢复现场 + onChange 实时跟踪进度）
     private func syncUpdateStatus() {
         switch manager.updateState {
         case .downloading(let p): updateStatus = .downloading(p)
-        case .completed: updateStatus = .latest
+        case .completed: updateStatus = .ready
         case .failed: updateStatus = .failed
         default: break
         }
@@ -133,56 +154,58 @@ struct MenuBarPopoverView: View {
     private var deviceIcon: String { deviceIconName(for: deviceName) }
 
     private var statusCard: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
-            IconTile(systemImage: deviceIcon, tone: presentation.tone, size: 32)
+        HStack(spacing: 10) {
+            IconTile(systemImage: deviceIcon, tone: presentation.tone, size: 34)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    statusDot
                     Text(deviceName)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(FUnlockTheme.Text.primary.color)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                        // 优先占用弹性空间，剩余才交给 Spacer，避免设备名被过早截断
                         .layoutPriority(1)
                     Spacer(minLength: 6)
-                    StatusBadge(presentation: presentation, onElevatedSurface: true)
+                    Text(signalText)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
                         .fixedSize()
                 }
                 signalRow
             }
         }
-        .padding(FUnlockTheme.Space.sm)
+        .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md)
+            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
                 .fill(FUnlockTheme.Surface.well.color)
         )
-        .padding(FUnlockTheme.Space.sm)
+        .overlay(
+            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
     }
 
     private var signalRow: some View {
         HStack(spacing: 6) {
-            Text(t("signal_quality_label"))
-                .font(.caption2)
-                .foregroundStyle(FUnlockTheme.Text.tertiary.color)
+            statusDot
+            Text(t(presentation.titleKey))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(presentation.tone.altTextColor)
+            Spacer(minLength: 6)
             if hasSignal {
                 signalBarsView
                 Text(signalLevel.main)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(signalLevel == .weak
                                      ? FUnlockTheme.State.amberText.color
-                                     : FUnlockTheme.State.safeText.color)
+                                     : FUnlockTheme.Text.secondary.color)
             } else {
                 Text(t("mb_signal_lost"))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(FUnlockTheme.State.amberText.color)
             }
-            Spacer(minLength: 6)
-            // 信号 dBm 数据：等宽字体确保数据权威性
-            Text(signalText)
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
         }
     }
 
@@ -232,37 +255,160 @@ struct MenuBarPopoverView: View {
 
     private var signalText: String { Self.signalText(effectiveRSSI: rssiSnapshot, hasSignal: hasSignal) }
 
-    // MARK: 功能 2：自动解锁总开关（整行为单按钮，避免嵌套 Toggle 双重触发）
+    // MARK: 功能 2：自动解锁总开关（原生 macOS 开关）
 
     private var enableRow: some View {
-        ControlRow(
-            icon: "power",
-            tone: enabled ? .safe : .neutral,
-            title: t("mb_enable"),
-            trailing: AnyView(capsuleToggle)
-        ) {
-            withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) { enabled.toggle() }
+        HStack(spacing: FUnlockTheme.Space.xs) {
+            Image(systemName: "power")
+                .font(.callout)
+                .foregroundStyle((enabled ? StatusTone.safe : StatusTone.neutral).textColor)
+                .frame(width: 18)
+            Text(t("mb_enable"))
+                .font(.body)
+                .foregroundStyle(FUnlockTheme.Text.primary.color)
+            Spacer(minLength: FUnlockTheme.Space.xs)
+            Toggle("", isOn: $enabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityLabel(Text(t("mb_enable")))
         }
-        // 自绘 Capsule 滑轨对读屏器不可见：把「开关」语义与当前档位补到整行按钮上
-        .accessibilityAddTraits(.isToggle)
-        .accessibilityValue(enabled ? t("mb_switch_on") : t("mb_switch_off"))
+        .padding(.horizontal, FUnlockTheme.Space.xs)
+        .padding(.vertical, 6)
+        .frame(minHeight: 32)
     }
 
-    private var capsuleToggle: some View {
-        Capsule()
-            .fill(enabled ? FUnlockTheme.State.safeFill.color
-                          : FUnlockTheme.Text.tertiary.color.opacity(0.35))
-            .frame(width: 32, height: 18)
-            .overlay(Capsule().strokeBorder(FUnlockTheme.Surface.border.color, lineWidth: 1))
-            .overlay(alignment: enabled ? .trailing : .leading) {
-                Circle()
-                    .fill(FUnlockTheme.Surface.card.color)
-                    .frame(width: 14, height: 14)
-                    .padding(2)
+    // MARK: 功能 3-7：设置 / 统计 / 锁屏
+
+    // MARK: - 临时暂停
+
+    private var pauseBanner: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { _ in
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(FUnlockTheme.State.amberText.color)
+                Text(pauseDescription)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 6)
+                Button(t("resume_now")) { resumePause() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
+            .padding(.horizontal, FUnlockTheme.Space.sm)
+            .padding(.vertical, 6)
+            .background(FUnlockTheme.State.amberFill.color.opacity(0.12))
+        }
     }
 
-    // MARK: 功能 3-7：设置 / 密码 / 更新 / 统计 / 锁屏
+    private var pauseRow: some View {
+        VStack(spacing: 0) {
+            ControlRow(
+                icon: manager.isTemporarilyPaused ? "pause.circle.fill" : "pause.circle",
+                tone: manager.isTemporarilyPaused ? .amber : .neutral,
+                title: manager.isTemporarilyPaused ? t("pause_active") : t("pause_temporarily"),
+                trailing: AnyView(
+                    Image(systemName: showPauseOptions ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                )
+            ) {
+                withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) {
+                    showPauseOptions.toggle()
+                }
+                notifyResize()
+            }
+            .disabled(!enabled && !manager.isTemporarilyPaused)
+
+            if showPauseOptions {
+                VStack(spacing: 6) {
+                    if manager.isTemporarilyPaused {
+                        Text(pauseDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button(t("resume_now")) { resumePause() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    } else {
+                        HStack(spacing: 6) {
+                            pauseOptionButton(t("pause_hour"), mode: .hour)
+                            pauseOptionButton(t("pause_until_lock"), mode: .untilLock)
+                            pauseOptionButton(t("pause_today"), mode: .today)
+                        }
+                    }
+                }
+                .padding(.horizontal, FUnlockTheme.Space.xs)
+                .padding(.top, 2)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func pauseOptionButton(_ title: String, mode: FUnManager.TemporaryPauseMode) -> some View {
+        Button(title) {
+            manager.pauseTemporarily(mode)
+            withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) { showPauseOptions = false }
+            notifyResize()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func resumePause() {
+        manager.resumeFromPause()
+        notifyResize()
+    }
+
+    private var pauseDescription: String {
+        if manager.temporaryPauseMode == .untilLock {
+            return "\(t("pause_active")) · \(t("pause_until_lock"))"
+        }
+        guard let remaining = manager.pauseRemainingSeconds else { return t("pause_active") }
+        let duration = Duration.seconds(Int(remaining))
+            .formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+        return "\(t("pause_active")) · \(t("pause_remaining")) \(duration)"
+    }
+
+    private func notifyResize() {
+        DispatchQueue.main.async { onResizeRequest?() }
+    }
+
+    // MARK: - 场景快切
+
+    private var sceneRow: some View {
+        HStack(spacing: FUnlockTheme.Space.xs) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            Text(t("scene_profile"))
+                .font(.body)
+            Spacer(minLength: FUnlockTheme.Space.xs)
+            Picker("", selection: profileSelection) {
+                ForEach(ProfileManager.shared.profiles) { profile in
+                    Text(profile.name).tag(profile.id)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: 150)
+        }
+        .padding(.horizontal, FUnlockTheme.Space.xs)
+        .padding(.vertical, 6)
+    }
+
+    private var profileSelection: Binding<String> {
+        Binding(
+            get: { ProfileManager.shared.activeProfileID },
+            set: { id in
+                ProfileManager.shared.setActive(id)
+                ProfileManager.shared.applyActiveProfile(to: manager)
+                ProfileAutoSwitcher.shared.noteManualSelection()
+            }
+        )
+    }
 
     private var actionRows: some View {
         VStack(spacing: 2) {
@@ -270,86 +416,52 @@ struct MenuBarPopoverView: View {
                        shortcut: "⌘,", keyShortcut: (",", .command)) {
                 onAction(.openSettings)
             }
-            ControlRow(icon: "key", title: t("menu_change_password")) {
-                onAction(.changePassword)
-            }
-            ControlRow(icon: updateIcon, tone: updateTone, title: updateText,
-                       trailing: AnyView(updateTrailing), isEnabled: !isUpdateInProgress) {
-                startUpdateCheck()
-            }
-            Hairline()
-            // 数据展示与危险操作：与上方系统配置类分组隔开
             ControlRow(icon: "chart.bar", title: t("menu_stats"),
                        shortcut: "⌘S", keyShortcut: ("s", .command)) {
                 onAction(.showStats)
             }
+            // 锁屏沿用 AppDelegate 注册的全局 ⌘⇧L；此处只展示提示，避免双重触发
             ControlRow(icon: "lock.fill", tone: .danger, title: t("menu_lock_now"),
-                       shortcut: "⌃⌘Q", keyShortcut: ("q", [.command, .control])) {
+                       shortcut: "⌘⇧L") {
                 onAction(.lockNow)
             }
         }
-        .padding(.vertical, 3)
     }
+
+    // MARK: 更新提示条（仅在新版本出现时展示于顶部）
 
     @ViewBuilder
-    private var updateTrailing: some View {
+    private var updateBanner: some View {
         switch updateStatus {
-        case .checking: ProgressView().controlSize(.small)
-        case .downloading(let p):
-            Text("\(Int(p * 100))%")
-                .font(.caption2.monospacedDigit()).foregroundStyle(FUnlockTheme.Text.secondary.color)
-        default: EmptyView()
+        case .downloading(let progress):
+            updateBannerRow(icon: "arrow.down.circle.fill",
+                            text: String(format: t("menu_download_progress"), Int(progress * 100)),
+                            tone: .neutral)
+        case .ready:
+            updateBannerRow(icon: "checkmark.circle.fill",
+                            text: t("notification_update_available"),
+                            tone: .safe)
+        case .failed:
+            // 后台检查失败不打扰：仅在正向发现新版本时展示
+            EmptyView()
+        case .idle:
+            EmptyView()
         }
     }
 
-    private var isUpdateInProgress: Bool {
-        switch updateStatus {
-        case .checking, .downloading: true
-        default: false
+    private func updateBannerRow(icon: String, text: String, tone: StatusTone) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tone.textColor)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(FUnlockTheme.Text.primary.color)
+            Spacer(minLength: 0)
         }
-    }
-
-    private var updateIcon: String {
-        switch updateStatus {
-        case .idle, .checking: "arrow.clockwise"
-        case .downloading: "arrow.down.circle"
-        case .latest: "checkmark.circle"
-        case .failed: "exclamationmark.triangle"
-        }
-    }
-
-    private var updateTone: StatusTone {
-        switch updateStatus {
-        case .latest: .safe
-        case .failed: .danger
-        default: .neutral
-        }
-    }
-
-    private var updateText: String {
-        switch updateStatus {
-        case .idle: t("menu_check_update")
-        case .checking: t("menu_checking")
-        case .downloading: t("menu_downloading")
-        case .latest: t("already_latest")
-        case .failed: t("mb_update_failed")
-        }
-    }
-
-    private func startUpdateCheck() {
-        guard updateStatus != .checking else { return }
-        withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) { updateStatus = .checking }
-        manager.forceCheckUpdateResult { result in
-            switch result {
-            case .available:
-                // 有新版：download 自动开始，进度由 onChange(of: updateState) 接管
-                break
-            case .upToDate:
-                withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) { updateStatus = .latest }
-            case .failed:
-                withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.fast) { updateStatus = .failed }
-            }
-        }
+        .padding(.horizontal, FUnlockTheme.Space.sm)
+        .padding(.vertical, 6)
+        .background(tone.fillColor.opacity(0.12))
     }
 
     // MARK: 功能 8：退出

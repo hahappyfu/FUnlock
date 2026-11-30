@@ -6,23 +6,32 @@ import SwiftUI
 
 // MARK: - 卡片
 
-/// 实体卡片：card 表面 + 1px 装饰描边 + radius-lg。无阴影、无渐变。
+/// 统一精密卡片：系统控制表面 + 0.5pt 精细发丝描边 + 极轻环境阴影，层次清晰不厚重
 struct FUnlockCard<Content: View>: View {
     var padding: CGFloat = FUnlockTheme.Space.md
     var cornerRadius: CGFloat = FUnlockTheme.Radius.lg
     @ViewBuilder var content: Content
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         content
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: cornerRadius)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(FUnlockTheme.Surface.card.color)
+                    .shadow(
+                        color: colorScheme == .dark ? .clear : Color.black.opacity(0.045),
+                        radius: 6, x: 0, y: 2
+                    )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(FUnlockTheme.Surface.border.color, lineWidth: 1)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07),
+                        lineWidth: 1
+                    )
             )
     }
 }
@@ -90,21 +99,21 @@ struct InlineNotice: View {
             }
             Spacer(minLength: FUnlockTheme.Space.xs)
             if let actionTitle, let action {
-                InstrumentButton(title: actionTitle, kind: .secondary, action: action)
+                Button(actionTitle, action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
-        .padding(.vertical, FUnlockTheme.Space.sm)
+        .padding(.vertical, 10)
         .padding(.horizontal, FUnlockTheme.Space.md)
         .background(
-            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md)
-                .fill(FUnlockTheme.Surface.well.color)
+            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                .fill(tone.color.opacity(0.08))
         )
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(tone.color)
-                .frame(width: 4)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md))
+        .overlay(
+            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                .strokeBorder(tone.color.opacity(0.20), lineWidth: 1)
+        )
     }
 }
 
@@ -144,17 +153,17 @@ struct PrecisionFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .textFieldStyle(.plain)
-            .padding(.vertical, 5)
-            .padding(.horizontal, FUnlockTheme.Space.xs)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
             .background(
-                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm)
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm, style: .continuous)
                     .fill(FUnlockTheme.Surface.well.color)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm)
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm, style: .continuous)
                     .strokeBorder(isFocused ? FUnlockTheme.Accent.base.color
-                                            : FUnlockTheme.Surface.borderStrong.color,
-                                  lineWidth: isFocused ? 2 : 1)
+                                            : Color.primary.opacity(0.10),
+                                  lineWidth: isFocused ? 1.5 : 1)
             )
             .animation(reduceMotion ? nil : FUnlockTheme.Motion.fast, value: isFocused)
             .focused($isFocused)
@@ -356,30 +365,20 @@ struct PrecisionToggleRow: View {
 
 // MARK: - 状态徽标
 
-/// 状态徽标：图标 + 文案 + 语义色（颜色之外必须有形与字）
+/// 状态指示：干净的语义色圆点 + 文字（无沉重描边胶囊）
 struct StatusBadge: View {
     let presentation: StatusPresentation
-    /// 放在 sidebar / well 等抬升表面时置 true，浅色下改用更深一档的文字色（≥ 4.5:1）
     var onElevatedSurface: Bool = false
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: presentation.icon)
-                .font(.caption2.weight(.semibold))
+        HStack(spacing: 5) {
+            Circle()
+                .fill(presentation.tone.fillColor)
+                .frame(width: 7, height: 7)
             Text(t(presentation.titleKey))
-                .font(.caption.weight(.semibold))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(onElevatedSurface ? presentation.tone.altTextColor : presentation.tone.textColor)
         }
-        .foregroundStyle(onElevatedSurface ? presentation.tone.altTextColor : presentation.tone.textColor)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(
-            Capsule().fill(presentation.tone.fillColor.opacity(reduceTransparency ? 0.20 : 0.12))
-        )
-        .overlay(
-            Capsule().strokeBorder(presentation.tone.fillColor.opacity(0.30), lineWidth: 1)
-        )
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(accessibilityText))
     }

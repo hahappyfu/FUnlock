@@ -1,4 +1,5 @@
 import XCTest
+import CoreBluetooth
 @testable import FUnlock
 
 /// 测试 FUnManager 的预备唤醒与阶梯解锁行为
@@ -401,6 +402,26 @@ class PowerStateScanControlIntegrationTests: XCTestCase {
         manager.onSystemSleep()  // 0.2s 内再次睡眠
         try? await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertEqual(manager.state.system, .sleeping)
+    }
+
+    /// 休眠期 macOS 下电蓝牙或蓝牙已恢复时，不得弹出陈旧的蓝牙关闭告警
+    func testBluetoothPowerWarnSuppressedDuringSleepOrWhenRecovered() {
+        XCTAssertFalse(
+            AppDelegate.shouldWarnBluetoothPowerOff(systemState: .sleeping, bluetoothState: .poweredOff),
+            "系统休眠期间 macOS 下电蓝牙属于正常行为，不应告警"
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnBluetoothPowerOff(systemState: .awake, bluetoothState: .poweredOn),
+            "蓝牙已恢复 poweredOn 时不应再发出陈旧告警"
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnBluetoothPowerOff(systemState: .awake, bluetoothState: .resetting),
+            "蓝牙重置过渡态不应误报关闭"
+        )
+        XCTAssertTrue(
+            AppDelegate.shouldWarnBluetoothPowerOff(systemState: .awake, bluetoothState: .poweredOff),
+            "系统清醒且蓝牙确实关闭时应当告警"
+        )
     }
 }
 

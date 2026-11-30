@@ -47,7 +47,12 @@ protocol FUnDelegate: AnyObject {
     func updateRSSI(rssi: Int?, active: Bool)
     func updatePresence(presence: Bool, reason: String)
     func bluetoothPowerWarn()
+    func bluetoothPowerRecovered()
     func onDeviceApproached()
+}
+
+extension FUnDelegate {
+    func bluetoothPowerRecovered() {}
 }
 
 /// BLE 中央管理器（协调 Facade）。
@@ -309,8 +314,12 @@ extension FUn {
     }
 
     func scannerDidPowerOn(_ scanner: BLEScanner) {
-        // 恢复供电后重置告警资格；真正弹窗仍由 scannerDidPowerOff 的 60s 限频控制
+        // 恢复供电后重置告警资格，并通知宿主清除已投递的蓝牙关闭通知；
+        // 真正告警仍由 scannerDidPowerOff 的 60s 限频控制
         lock.withLock { powerWarn = true }
+        Task { @MainActor [weak self] in
+            self?.delegate?.bluetoothPowerRecovered()
+        }
     }
 
     func scannerDidPowerOff(_ scanner: BLEScanner) {

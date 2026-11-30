@@ -1,5 +1,5 @@
 // SidebarView.swift
-// 4 分区侧边栏：顶部状态徽标 + 设备/信号，底部版本条（恢复关于入口）
+// 原生全高侧边栏：顶部纯导航 List(.sidebar)，底部设备实时遥测停靠区 + 版本入口
 
 import SwiftUI
 
@@ -10,24 +10,27 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            List {
+            List(selection: selectionBinding) {
                 ForEach(MenuTab.allCases) { tab in
-                    SidebarRow(tab: tab, isSelected: selectedTab == tab) {
-                        selectedTab = tab
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                    Label(tab.label, systemImage: tab.icon)
+                        .tag(tab)
                 }
             }
             .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            versionBar
+
+            deviceDock
         }
-        .background(FUnlockTheme.Surface.sidebar.color)
     }
 
-    // MARK: - 顶部状态
+    /// 单选 List 需要可选 selection；保留非可选 selectedTab 以兼容外部通知驱动
+    private var selectionBinding: Binding<MenuTab?> {
+        Binding(
+            get: { selectedTab },
+            set: { if let tab = $0 { selectedTab = tab } }
+        )
+    }
+
+    // MARK: - 底部实时遥测停靠区
 
     private var presentation: StatusPresentation {
         StatusPresentation.resolve(screen: manager.state.screen,
@@ -35,80 +38,56 @@ struct SidebarView: View {
                                    hasDevice: manager.monitoredDeviceName != nil)
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            StatusBadge(presentation: presentation, onElevatedSurface: true)
-            HStack(spacing: 6) {
-                Text(manager.monitoredDeviceName ?? t("no_device"))
-                    .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(manager.rssi.map { "\($0) dBm" } ?? "-- dBm")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+    private var deviceDock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    StatusBadge(presentation: presentation, onElevatedSurface: true)
+                    Spacer(minLength: 4)
+                    Text(manager.rssi.map { "\($0) dBm" } ?? "-- dBm")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: deviceIconName(for: manager.monitoredDeviceName ?? ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(manager.monitoredDeviceName ?? t("no_device"))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
             }
-        }
-        .padding(.horizontal, FUnlockTheme.Space.sm)
-        .padding(.top, FUnlockTheme.Space.sm)
-        .padding(.bottom, FUnlockTheme.Space.xs)
-    }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                    .fill(FUnlockTheme.Surface.well.color)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+            )
 
-    // MARK: - 行
-
-    private struct SidebarRow: View {
-        let tab: MenuTab
-        let isSelected: Bool
-        let action: () -> Void
-
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-        var body: some View {
-            Button(action: action) {
-                HStack(spacing: FUnlockTheme.Space.xs) {
-                    Image(systemName: tab.icon)
-                        .font(.callout)
-                        .foregroundStyle(isSelected ? FUnlockTheme.Accent.base.color
-                                                    : FUnlockTheme.Text.secondary.color)
-                        .frame(width: 18)
-                    Text(tab.label)
-                        .font(.body.weight(isSelected ? .medium : .regular))
-                        .foregroundStyle(isSelected ? FUnlockTheme.Text.primary.color
-                                                    : FUnlockTheme.Text.secondary.color)
+            Button(action: onOpenAbout) {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                    Text("FUnlock \(versionString)")
+                        .font(.caption.monospacedDigit())
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, FUnlockTheme.Space.xs)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: FUnlockTheme.Radius.md)
-                        .fill(isSelected ? FUnlockTheme.Accent.base.color.opacity(0.12) : .clear)
-                )
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .animation(reduceMotion ? nil : FUnlockTheme.Motion.fast, value: isSelected)
+            .accessibilityLabel(Text(t("about_funlock")))
         }
-    }
-
-    // MARK: - 版本条
-
-    private var versionBar: some View {
-        Button(action: onOpenAbout) {
-            HStack(spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(.caption)
-                Text("FUnlock \(versionString)")
-                    .font(.caption.monospacedDigit())
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            .padding(.horizontal, FUnlockTheme.Space.sm)
-            .padding(.vertical, FUnlockTheme.Space.xs)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .overlay(alignment: .top) { Hairline() }
-        .accessibilityLabel(Text(t("about_funlock")))
+        .padding(.horizontal, FUnlockTheme.Space.sm)
+        .padding(.top, FUnlockTheme.Space.xs)
+        .padding(.bottom, FUnlockTheme.Space.sm)
     }
 
     private var versionString: String {

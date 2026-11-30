@@ -1,8 +1,8 @@
 // BehaviorSettingsView.swift
-// Tab 2：行为与通知 —— 合并原有 基础 / 解锁 / 锁定 三个 Tab 与两张通知卡
-// 规格：docs/superpowers/specs/2026-11-24-precision-instrument-ui-redesign-spec.md §4.3
+// Tab 2：行为与通知 —— 原生 Form(.grouped) 分组
 
 import SwiftUI
+import AppKit
 import ServiceManagement
 
 struct BehaviorSettingsView: View {
@@ -18,93 +18,81 @@ struct BehaviorSettingsView: View {
     @AppStorage("preferNativeWatchUnlock", store: ConfigStore.shared.defaults) private var preferNativeWatchUnlock = true
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                runtimeCard
-                unlockCard
-                lockCard
-                notificationCard
+        Form {
+            Section {
+                toggleRow(t("enable"), t("enable_desc"), $enabled)
+                    .onChange(of: enabled) { _, isOn in
+                        // 手动重新开启总开关：同步清除临时暂停
+                        if isOn { (NSApp.delegate as? AppDelegate)?.manager?.resumeFromPause() }
+                    }
+                toggleRow(t("launch_at_login"), t("launch_at_login_desc"), $launchAtLogin) { value in
+                    syncLaunchAtLogin(value)
+                }
+                toggleRow(t("keep_alive_while_present"), t("keep_alive_while_present_desc"),
+                          $keepAliveWhilePresent)
+                Button(t("menu_change_password"), systemImage: "key") {
+                    // 复用 AppDelegate 既有改密弹窗逻辑
+                    (NSApp.delegate as? AppDelegate)?.changePassword()
+                }
+                .buttonStyle(.bordered)
+            } header: {
+                Text(t("settings_section_runtime"))
             }
-            .padding(.horizontal, FUnlockTheme.Space.md)
-            .padding(.top, FUnlockTheme.Space.sm)
-            .padding(.bottom, FUnlockTheme.Space.lg)
-        }
-    }
 
-    // MARK: - 运行
-
-    private var runtimeCard: some View {
-        FUnlockCard {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                PrecisionToggleRow(icon: "power", tone: .safe,
-                                   title: t("enable"), subtitle: t("enable_desc"),
-                                   isOn: $enabled)
-                Hairline()
-                PrecisionToggleRow(icon: "arrow.up.circle", tone: .neutral,
-                                   title: t("launch_at_login"), subtitle: t("launch_at_login_desc"),
-                                   isOn: $launchAtLogin, onChange: syncLaunchAtLogin)
-                Hairline()
-                PrecisionToggleRow(icon: "bolt.shield", tone: .neutral,
-                                   title: t("keep_alive_while_present"), subtitle: t("keep_alive_while_present_desc"),
-                                   isOn: $keepAliveWhilePresent)
+            Section {
+                toggleRow(t("wake_on_proximity"), t("wake_on_proximity_desc"), $wakeOnProximity)
+                toggleRow(t("wake_without_unlock"), t("wake_without_unlock_desc"), $wakeWithoutUnlocking)
+                toggleRow(t("use_screensaver"), t("use_screensaver_desc"), $useScreensaver)
+                toggleRow(t("prefer_native_watch_unlock"), t("prefer_native_watch_unlock_desc"),
+                          $preferNativeWatchUnlock)
+            } header: {
+                Text(t("settings_section_proximity"))
             }
-        }
-    }
 
-    // MARK: - 解锁
-
-    private var unlockCard: some View {
-        FUnlockCard {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                PrecisionToggleRow(icon: "display", tone: .neutral,
-                                   title: t("wake_on_proximity"), subtitle: t("wake_on_proximity_desc"),
-                                   isOn: $wakeOnProximity)
-                Hairline()
-                PrecisionToggleRow(icon: "lock.open", tone: .neutral,
-                                   title: t("wake_without_unlock"), subtitle: t("wake_without_unlock_desc"),
-                                   isOn: $wakeWithoutUnlocking)
-                Hairline()
-                PrecisionToggleRow(icon: "sparkles.tv", tone: .neutral,
-                                   title: t("use_screensaver"), subtitle: t("use_screensaver_desc"),
-                                   isOn: $useScreensaver)
-                Hairline()
-                PrecisionToggleRow(icon: "applewatch.radiowaves.left.and.right", tone: .neutral,
-                                   title: t("prefer_native_watch_unlock"), subtitle: t("prefer_native_watch_unlock_desc"),
-                                   isOn: $preferNativeWatchUnlock)
+            Section {
+                toggleRow(t("pause_on_lock"), t("pause_on_lock_desc"), $pauseItunes)
+                toggleRow(t("sleep_display_on_lock"), t("sleep_display_on_lock_desc"), $sleepDisplay)
+                toggleRow(t("defer_lock_on_input"), t("defer_lock_on_input_desc"), $lockOnIdle)
+            } header: {
+                Text(t("settings_section_locking"))
             }
-        }
-    }
 
-    // MARK: - 锁定
-
-    private var lockCard: some View {
-        FUnlockCard {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                PrecisionToggleRow(icon: "pause.circle", tone: .neutral,
-                                   title: t("pause_on_lock"), subtitle: t("pause_on_lock_desc"),
-                                   isOn: $pauseItunes)
-                Hairline()
-                PrecisionToggleRow(icon: "moon.fill", tone: .neutral,
-                                   title: t("sleep_display_on_lock"), subtitle: t("sleep_display_on_lock_desc"),
-                                   isOn: $sleepDisplay)
-                Hairline()
-                PrecisionToggleRow(icon: "keyboard", tone: .neutral,
-                                   title: t("defer_lock_on_input"), subtitle: t("defer_lock_on_input_desc"),
-                                   isOn: $lockOnIdle)
-            }
-        }
-    }
-
-    // MARK: - 通知
-
-    private var notificationCard: some View {
-        FUnlockCard {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
+            Section {
+                Text(t("settings_intruded_hint"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 IMSettingsCard()
-                Hairline()
+                Divider()
                 BarkSettingsCard()
+            } header: {
+                Text(t("settings_section_notifications"))
             }
         }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 行
+
+    private func toggleRow(_ title: String, _ subtitle: String,
+                           _ isOn: Binding<Bool>,
+                           onChange: ((Bool) -> Void)? = nil) -> some View {
+        Toggle(isOn: Binding(
+            get: { isOn.wrappedValue },
+            set: { newValue in
+                isOn.wrappedValue = newValue
+                onChange?(newValue)
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .toggleStyle(.switch)
     }
 
     // MARK: - 开机自启

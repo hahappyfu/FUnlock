@@ -1,5 +1,5 @@
 // MainWindowView.swift
-// 4 分区主骨架：侧边栏 + 内容区 + 权限提示 + 底部操作栏 + Sheet 管理
+// 4 分区主骨架：侧边栏 + 内容区 + 权限提示 + Sheet 管理
 
 import SwiftUI
 import AppKit
@@ -68,31 +68,25 @@ struct MainWindowView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            NavigationSplitView {
+        NavigationSplitView {
             SidebarView(selectedTab: $selectedTab, manager: manager) {
                 showAbout = true
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
+            .navigationSplitViewColumnWidth(min: 196, ideal: 212, max: 240)
         } detail: {
             VStack(alignment: .leading, spacing: 0) {
                 if !axGranted || !btGranted {
                     permissionNotices
-                        .padding(.horizontal, FUnlockTheme.Space.md)
+                        .padding(.horizontal, FUnlockTheme.Space.lg)
                         .padding(.top, FUnlockTheme.Space.sm)
                         .padding(.bottom, FUnlockTheme.Space.xs)
                 }
                 contentView
-                    .padding(.bottom, FUnlockTheme.Space.lg)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .navigationTitle(selectedTab.label)
         }
-            bottomBar
-        }
-        .frame(minWidth: 560, minHeight: 460)
-        .background {
-            // 精密仪器风：实体画布底，无材质、无极光、无渐变
-            FUnlockTheme.Surface.canvas.color.ignoresSafeArea()
-        }
+        .frame(minWidth: 680, minHeight: 520)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -166,28 +160,6 @@ struct MainWindowView: View {
         .sheet(isPresented: $showAbout) {
             AboutView()
         }
-    }
-
-    // MARK: - 底部操作栏
-
-    private var bottomBar: some View {
-        VStack(spacing: 0) {
-            Hairline()
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                InstrumentButton(title: t("lock_now"), systemImage: "lock.fill",
-                                 kind: .destructive) {
-                    manager.lockNow()
-                }
-                Spacer()
-                InstrumentButton(title: t("quit"), systemImage: "power",
-                                 kind: .secondary) {
-                    NSApplication.shared.terminate(nil)
-                }
-            }
-            .padding(.horizontal, FUnlockTheme.Space.md)
-            .padding(.vertical, FUnlockTheme.Space.xs)
-        }
-        .background(FUnlockTheme.Surface.canvas.color)
     }
 
     // MARK: - 内容

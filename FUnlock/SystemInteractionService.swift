@@ -2,6 +2,7 @@ import Foundation
 import Cocoa
 import UserNotifications
 import IOKit
+import CoreAudio
 
 /// 锁屏期间需要延迟展示的告警类型（按类型去重）。
 enum DeferredAlertKind: Hashable {
@@ -844,5 +845,107 @@ final class SystemInteractionService: Sendable {
     @MainActor
     func showAbnormalUnlockAlert(count: Int, window: Int) {
         enqueueOrPresentAlert(.abnormalUnlock(count: count, window: window))
+    }
+}
+
+// MARK: - 锁屏自动静音（CoreAudio）
+
+/// 锁屏静音默认输出设备：记录设备 UID 与原静音态，
+/// 仅在默认设备未变且仍为程序静音态时恢复。串行队列执行，不阻塞主线程。
+/// @unchecked Sendable 依据：snapshot 与 CoreAudio 调用全部锁定在串行 queue 内
+final class AudioMuteController: @unchecked Sendable {
+    static let shared = AudioMuteController()
+    private init() {}
+
+    private struct Snapshot {
+        let deviceUID: String?
+        let wasMuted: Bool
+    }
+
+    private let queue = DispatchQueue(label: "com.funlock.audio.mute", qos: .utility)
+    private var snapshot: Snapshot?
+    private var isTesting: Bool { NSClassFromString("XCTestCase") != nil }
+
+    func muteOnLockIfNeeded() {
+        guard !isTesting,
+              ConfigStore.shared.bool(forKey: "autoMuteOnLock", default: false) else { return }
+        queue.async { [weak self] in
+            guard let self, let device = Self.defaultOutputDevice() else { return }
+            let uid = Self.deviceUID(device)
+            let wasMuted = Self.isMuted(device)
+            if !wasMuted, Self.canSetMute(device) {
+                Self.setMute(device, muted: true)
+            }
+            self.snapshot = Snapshot(deviceUID: uid, wasMuted: wasMuted)
+        }
+    }
+
+    func restoreOnUnlockIfNeeded() {
+        guard !isTesting,
+              ConfigStore.shared.bool(forKey: "autoMuteOnLock", default: false) else { return }
+        queue.async { [weak self] in
+            guard let self, let saved = self.snapshot else { return }
+            self.snapshot = nil
+            guard !saved.wasMuted,
+                  let device = Self.defaultOutputDevice(),
+                  Self.deviceUID(device) == saved.deviceUID,
+                  Self.isMuted(device) else { return }
+            Self.setMute(device, muted: false)
+        }
+    }
+
+    // MARK: - CoreAudio helpers
+
+    private static var muteAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
+                                   mScope: kAudioObjectPropertyScopeOutput,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func defaultOutputDevice() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                                &address, 0, nil, &size, &device)
+        guard status == noErr, device != AudioDeviceID(kAudioObjectUnknown) else { return nil }
+        return device
+    }
+
+    private static func deviceUID(_ device: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &uid) {
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, $0)
+        }
+        guard status == noErr, let uid else { return nil }
+        return uid.takeRetainedValue() as String
+    }
+
+    private static func canSetMute(_ device: AudioDeviceID) -> Bool {
+        var address = muteAddress
+        var settable: DarwinBoolean = false
+        let status = AudioObjectIsPropertySettable(device, &address, &settable)
+        return status == noErr && settable.boolValue
+    }
+
+    private static func isMuted(_ device: AudioDeviceID) -> Bool {
+        var address = muteAddress
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value)
+        return status == noErr && value != 0
+    }
+
+    private static func setMute(_ device: AudioDeviceID, muted: Bool) {
+        var address = muteAddress
+        var value: UInt32 = muted ? 1 : 0
+        _ = AudioObjectSetPropertyData(device, &address, 0, nil,
+                                       UInt32(MemoryLayout<UInt32>.size), &value)
     }
 }

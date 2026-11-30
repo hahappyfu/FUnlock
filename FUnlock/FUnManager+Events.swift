@@ -72,6 +72,7 @@ extension FUnManager {
         // 休眠期间临时转 regular：睡眠/唤醒窗口内可能需要弹出交互窗（改密确认、更新安装确认），
         // accessory（菜单栏 agent）拿不到关键窗口焦点；唤醒完成在 onSystemWake 恢复 accessory
         NSApp.setActivationPolicy(.regular)
+        handlePauseOnLockTransition()
     }
 
     func onSystemWake() {
@@ -165,6 +166,7 @@ extension FUnManager {
         // 改用带 4s 完成窗口的判定，避免合法自动解锁被误判
         if !orchestrator.isAutoUnlockingOrRecentlyCompleted {
             recordUser(.userUnlocked)
+            handleUnlockAutomation()
         }
         // 状态机：用户解锁成功 → 重置为 active（退出降级/冷却）
         // 本方法已在 @MainActor 上执行，同步调用即可，无需再包一层 Task
@@ -198,6 +200,7 @@ extension FUnManager {
                 if !isDevicePresent && self.fun.unlockRSSI != FUn.UNLOCK_DISABLED {
                     ScriptRunner.shared.runScript("intruded", rssi: self.rssi, deviceName: self.monitoredDeviceName)
                     ScriptRunner.shared.logEvent("intruded", rssi: self.rssi)
+                    AutomationActionRunner.shared.run(event: "intruded")
                 }
                 self.resumeMediaIfNeeded()
             }
@@ -214,6 +217,8 @@ extension FUnManager {
             markManualLock()
         }
         state.screen = .screensaver
+        AudioMuteController.shared.muteOnLockIfNeeded()
+        handlePauseOnLockTransition()
     }
 
     func onScreensaverStop() {
@@ -274,6 +279,8 @@ extension FUnManager {
         // 在 state.screen 更新后记录，保证诊断日志的屏幕状态为锁屏后的 .locked(manual)，
         // 与 onUnlock 记录 userUnlocked 的时机语义一致
         if !isSelfLock { recordUser(.userLocked) }
+        AudioMuteController.shared.muteOnLockIfNeeded()
+        handlePauseOnLockTransition()
     }
 
     // MARK: - FUn 设备事件
@@ -427,6 +434,7 @@ extension FUnManager {
             ? .displaySleeping
             : .locked(reason: reason == "lost" ? .lost : .away)
         lastLockTime = now
+        handlePauseOnLockTransition()
         syncL0KeepAlive()
         checkAndPauseMedia()
         beginSelfLockWindow()
@@ -442,6 +450,7 @@ extension FUnManager {
             isAnomalous: snap.lastSignalAnomalous,
             event: .locked)
         sys.notifyLock(reason: reason)
+        handleLockAutomation(reason: reason)
         ScriptRunner.shared.runScript(reason, rssi: rssi, deviceName: monitoredDeviceName)
         ScriptRunner.shared.logEvent("locked: \(reason)", rssi: rssi)
         let lockReason: DecisionReason = (reason == "lost") ? .lockedLost : .lockedAway

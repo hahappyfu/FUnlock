@@ -100,6 +100,12 @@ final class ConfigStore: @unchecked Sendable {
         "permissionOnboarded",
         "keepAliveWhilePresent",
         "preferNativeWatchUnlock",
+        "autoMuteOnLock",
+        "unlockSoundEnabled",
+        "shortcutOnUnlocked",
+        "shortcutOnAway",
+        "shortcutOnLost",
+        "shortcutOnIntruded",
     ]
 
     /// 敏感键：导出时跳过（值与清单均不含），导入时不删除、不覆盖本机已有值。
@@ -205,6 +211,7 @@ final class ConfigStore: @unchecked Sendable {
         "pauseOnWiFi", "pauseItunes", "iMessageNotify", "manualLockNoAutoUnlock",
         "hasCompletedOnboarding", "hasShownGuide", "hasCheckedAccessibility",
         "permissionOnboarded", "barkNotify",
+        "autoMuteOnLock", "unlockSoundEnabled",
     ]
     /// 整数键（阈值/秒数）。
     static let intKeys: Set<String> = [
@@ -215,6 +222,7 @@ final class ConfigStore: @unchecked Sendable {
     static let stringKeys: Set<String> = [
         "device", "deviceName", "pauseOnWiFiSSID",
         "iMessageNotifyRecipient", "activeProfileID", "barkNotifyServer",
+        "shortcutOnUnlocked", "shortcutOnAway", "shortcutOnLost", "shortcutOnIntruded",
     ]
     /// Data 键（JSON payload）。
     static let dataKeys: Set<String> = ["profiles"]

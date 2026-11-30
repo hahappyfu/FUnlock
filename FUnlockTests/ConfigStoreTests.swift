@@ -148,6 +148,7 @@ final class ConfigStoreTests: XCTestCase {
         "hasCompletedOnboarding", "hasShownGuide", "hasCheckedAccessibility",
         "permissionOnboarded", "barkNotify",
         "keepAliveWhilePresent", "preferNativeWatchUnlock",
+        "autoMuteOnLock", "unlockSoundEnabled",
     ]
     private static let intKeys: [String: Int] = [
         "lockRSSI": -75, "unlockRSSI": -62, "wakeAdvance": 12, "preUnlockTrigger": 8,
@@ -158,6 +159,8 @@ final class ConfigStoreTests: XCTestCase {
         "pauseOnWiFiSSID": "Home-5G", "iMessageNotifyRecipient": "user@icloud.com",
         "activeProfileID": "work-profile",
         "barkNotifyServer": "https://api.day.app",
+        "shortcutOnUnlocked": "Unlocked", "shortcutOnAway": "Away",
+        "shortcutOnLost": "Lost", "shortcutOnIntruded": "Intruded",
     ]
     /// 敏感键（Task 14 起不再参与导出/导入往返；单独用 testExportRedacts… 覆盖）
     private static let sensitiveKeysList = ["barkNotifyKey"]
@@ -176,6 +179,19 @@ final class ConfigStoreTests: XCTestCase {
         all.formUnion(Self.sensitiveKeysList)
         XCTAssertEqual(all, Set(ConfigStore.exportableKeys),
                        "全量往返 key 清单必须与 exportableKeys 一一对应")
+    }
+
+    /// Phase 3：自动化配置必须可导出；临时暂停属于本机状态，不得导出
+    func testAutomationKeysExportableAndPauseKeysExcluded() {
+        let automationKeys = [
+            "autoMuteOnLock", "unlockSoundEnabled",
+            "shortcutOnUnlocked", "shortcutOnAway", "shortcutOnLost", "shortcutOnIntruded",
+        ]
+        for key in automationKeys {
+            XCTAssertTrue(ConfigStore.exportableKeys.contains(key), "\(key) 必须可导出")
+        }
+        XCTAssertFalse(ConfigStore.exportableKeys.contains("pauseMode"))
+        XCTAssertFalse(ConfigStore.exportableKeys.contains("pauseUntil"))
     }
 
     /// Data 经 "_b64:" base64 前缀导出 → 导入后逐字节还原

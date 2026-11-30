@@ -5,41 +5,44 @@ struct AboutView: View {
 
     var body: some View {
         SheetScaffold(title: t("about_funlock")) { dismiss() } content: {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                FUnlockCard {
+            VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
+                FUnlockCard(padding: FUnlockTheme.Space.lg, cornerRadius: FUnlockTheme.Radius.lg) {
                     VStack(spacing: FUnlockTheme.Space.xs) {
                         Image(nsImage: NSApp.applicationIconImage ?? NSImage())
+                            .resizable()
                             .frame(width: 64, height: 64)
                         Text("FUnlock")
                             .font(.title2.weight(.semibold))
                         Text("\(t("about_version")) \(versionString)")
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, FUnlockTheme.Space.xs)
                 }
 
-                FUnlockCard {
-                    VStack(alignment: .leading, spacing: FUnlockTheme.Space.xs) {
-                        InstrumentButton(title: t("about_visit_homepage"), systemImage: "globe",
-                                         kind: .secondary) {
+                FUnlockCard(padding: FUnlockTheme.Space.xs, cornerRadius: FUnlockTheme.Radius.lg) {
+                    VStack(spacing: 2) {
+                        ControlRow(icon: "globe", title: t("about_visit_homepage")) {
                             NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock")!)
                         }
-                        Hairline()
-                        InstrumentButton(title: t("about_check_releases"), systemImage: "arrow.down.circle",
-                                         kind: .secondary) {
+                        ControlRow(icon: "arrow.down.circle", title: t("about_check_releases")) {
                             NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock/releases")!)
+                        }
+                        ControlRow(icon: "arrow.clockwise", title: t("menu_check_update")) {
+                            // 复用 AppDelegate 既有手动检查逻辑（发现更新后自动进入下载）
+                            (NSApp.delegate as? AppDelegate)?.checkForUpdates()
                         }
                     }
                 }
 
                 SheetFooter {
-                    InstrumentButton(title: t("done"), kind: .primary) { dismiss() }
+                    Button(t("done")) { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
         }
-        .frame(width: 340, height: 400)
+        .frame(width: 360, height: 420)
     }
 
     private var versionString: String {

@@ -53,6 +53,26 @@ final class FUnManager {
     @ObservationIgnored private let updateChecker = UpdateChecker(defaults: ConfigStore.shared.defaults)
     @ObservationIgnored private let downloader = UpdateDownloader()
     private(set) var updateState: UpdateDownloader.State = .idle
+
+    // MARK: - 临时暂停（不改 Core：enabled=false + 时间戳门控）
+
+    enum TemporaryPauseMode: String, CaseIterable, Sendable {
+        case none, hour, untilLock, today
+
+        var isTimed: Bool { self == .hour || self == .today }
+    }
+
+    private(set) var temporaryPauseMode: TemporaryPauseMode = .none
+    private(set) var temporaryPauseUntil: Date?
+    var isTemporarilyPaused: Bool { temporaryPauseMode != .none }
+
+    var pauseRemainingSeconds: TimeInterval? {
+        guard temporaryPauseMode.isTimed, let until = temporaryPauseUntil else { return nil }
+        return max(0, until.timeIntervalSince(now))
+    }
+
+    @ObservationIgnored private var pauseTask: Task<Void, Never>?
+    @ObservationIgnored private var pauseGeneration: UInt64 = 0
     @ObservationIgnored let prefs = ConfigStore.shared.defaults
     /// 后台探测任务的取消句柄，纯内部簿记状态，不参与视图渲染，
     /// 且需在非隔离的 `deinit` 中访问，故显式排除在 @Observable 跟踪之外。
@@ -200,6 +220,23 @@ final class FUnManager {
             SecurityService.shared.handlePasswordChanged()
         }
         SystemInteractionService.shared.flushPendingAlerts()
+        handleUnlockAutomation()
+    }
+
+    /// 解锁成功的自动化收尾：恢复静音 + 提示音 + unlocked 快捷指令
+    func handleUnlockAutomation() {
+        AudioMuteController.shared.restoreOnUnlockIfNeeded()
+        if ConfigStore.shared.bool(forKey: "unlockSoundEnabled", default: false),
+           NSClassFromString("XCTestCase") == nil {
+            NSSound(named: "Glass")?.play()
+        }
+        AutomationActionRunner.shared.run(event: "unlocked")
+    }
+
+    /// 自动锁屏（设备离开/信号丢失）的自动化：静音 + away/lost 快捷指令
+    func handleLockAutomation(reason: String) {
+        AudioMuteController.shared.muteOnLockIfNeeded()
+        AutomationActionRunner.shared.run(event: reason == "lost" ? "lost" : "away")
     }
 
     func onUserUnlockedClearLatchForTesting() {
@@ -290,6 +327,7 @@ final class FUnManager {
 
         // 装配解锁流水线协调器（共用同一时间源，保证冷却/缓冲判定一致）
         self.orchestrator = UnlockOrchestrator(manager: self, nowProvider: nowProvider)
+        loadPauseState()
 
         fun.lock.withLock {
             fun.onKeepAliveRenew = { [weak self] in
@@ -307,6 +345,113 @@ final class FUnManager {
         deferredLockTask?.cancel()
         screenLockVerifyTask?.cancel()
         // orchestrator 随本类释放，其 deinit 负责取消 wakeTask / unlockTask
+    }
+
+    // MARK: - 临时暂停
+
+    /// 开始临时暂停：等效 enabled=false，并在到期/锁屏/手动恢复时还原。
+    func pauseTemporarily(_ mode: TemporaryPauseMode) {
+        guard mode != .none else { return }
+        // 总开关已关时暂停无意义；已暂停时允许切换模式
+        if !isTemporarilyPaused, !ConfigStore.shared.bool(forKey: "enabled", default: true) { return }
+
+        let until: Date
+        switch mode {
+        case .hour:
+            until = now.addingTimeInterval(3600)
+        case .today:
+            until = Calendar.current.nextDate(after: now,
+                                              matching: DateComponents(hour: 0, minute: 0, second: 0),
+                                              matchingPolicy: .nextTime) ?? now.addingTimeInterval(86_400)
+        case .untilLock:
+            until = .distantFuture
+        case .none:
+            return
+        }
+
+        ConfigStore.shared.set(mode.rawValue, forKey: "pauseMode")
+        if mode.isTimed {
+            prefs.set(until.timeIntervalSince1970, forKey: "pauseUntil")
+        } else {
+            prefs.removeObject(forKey: "pauseUntil")
+        }
+        prefs.set(false, forKey: "enabled")
+        temporaryPauseMode = mode
+        temporaryPauseUntil = mode.isTimed ? until : nil
+        AppLog.info(.sm, "pauseTemporarily", [("mode", mode.rawValue)])
+        schedulePauseExpiry()
+    }
+
+    /// 立即恢复（用户主动）。
+    func resumeFromPause() {
+        guard isTemporarilyPaused else { return }
+        clearPauseState(setEnabled: true, reason: "manual")
+    }
+
+    /// 对账：系统唤醒 / 解锁 / App 启动时调用，检查时间戳过期与手动重开总开关。
+    func reconcilePauseState() {
+        guard isTemporarilyPaused else { return }
+        // 用户手动把总开关切回 true：视为恢复
+        if ConfigStore.shared.bool(forKey: "enabled", default: true) {
+            clearPauseState(setEnabled: nil, reason: "masterEnabled")
+            return
+        }
+        if temporaryPauseMode == .untilLock {
+            if state.screen != .unlocked || SystemInteractionService.shared.isSystemSessionLocked() {
+                clearPauseState(setEnabled: true, reason: "untilLockAtLaunch")
+            }
+            return
+        }
+        guard let until = temporaryPauseUntil else {
+            clearPauseState(setEnabled: true, reason: "missingDeadline")
+            return
+        }
+        if now >= until {
+            clearPauseState(setEnabled: true, reason: "expired")
+        } else {
+            schedulePauseExpiry()
+        }
+    }
+
+    /// 系统锁屏 / 屏保 / 休眠 / 自身锁屏迁移：结束「暂停直到下次锁屏」
+    func handlePauseOnLockTransition() {
+        guard temporaryPauseMode == .untilLock else { return }
+        clearPauseState(setEnabled: true, reason: "lockTransition")
+    }
+
+    private func loadPauseState() {
+        let raw = ConfigStore.shared.string(forKey: "pauseMode") ?? "none"
+        let mode = TemporaryPauseMode(rawValue: raw) ?? .none
+        temporaryPauseMode = mode
+        let stamp = prefs.double(forKey: "pauseUntil")
+        temporaryPauseUntil = stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
+        if mode.isTimed { schedulePauseExpiry() }
+    }
+
+    private func schedulePauseExpiry() {
+        pauseGeneration &+= 1
+        let generation = pauseGeneration
+        pauseTask?.cancel()
+        pauseTask = nil
+        guard temporaryPauseMode.isTimed, let until = temporaryPauseUntil else { return }
+        let interval = max(0, until.timeIntervalSince(now))
+        pauseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.pauseGeneration == generation else { return }
+            self.reconcilePauseState()
+        }
+    }
+
+    private func clearPauseState(setEnabled: Bool?, reason: String) {
+        pauseGeneration &+= 1
+        pauseTask?.cancel()
+        pauseTask = nil
+        prefs.removeObject(forKey: "pauseMode")
+        prefs.removeObject(forKey: "pauseUntil")
+        temporaryPauseMode = .none
+        temporaryPauseUntil = nil
+        if let setEnabled { prefs.set(setEnabled, forKey: "enabled") }
+        AppLog.info(.sm, "pauseCleared", [("reason", reason)])
     }
 
     // MARK: - 阈值同步
@@ -387,6 +532,8 @@ final class FUnManager {
         markManualLock()
         state.screen = .locked(reason: .manual)
         lastLockTime = now
+        handlePauseOnLockTransition()
+        AudioMuteController.shared.muteOnLockIfNeeded()
         checkAndPauseMedia()
         SystemInteractionService.shared.lockOrSaveScreen(
             useScreensaver: prefs.bool(forKey: "screensaver"),

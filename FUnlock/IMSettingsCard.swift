@@ -51,14 +51,12 @@ struct IMSettingsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
             HStack(spacing: FUnlockTheme.Space.sm) {
-                IconTile(systemImage: "message.fill", tone: .neutral)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t("im_settings_title"))
+                    Label(t("im_settings_title"), systemImage: "message.fill")
                         .font(.body)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
                     Text(t("im_settings_desc"))
                         .font(.caption)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: FUnlockTheme.Space.xs)
                 Toggle("", isOn: $iMessageNotify)
@@ -70,7 +68,7 @@ struct IMSettingsCard: View {
             if iMessageNotify {
                 recipientRow
                 authorizationRow
-                Hairline()
+                Divider()
                 testRow
                 if !testStateMessage.isEmpty {
                     Text(testStateMessage)
@@ -90,7 +88,7 @@ struct IMSettingsCard: View {
                     .font(.body)
                 TextField(t("im_recipient_placeholder"), text: $recipient)
                     .font(.body)
-                    .precisionField()
+                    .textFieldStyle(.roundedBorder)
             }
             if !recipient.isEmpty && !recipientValid {
                 Text(t("im_recipient_invalid"))
@@ -108,8 +106,9 @@ struct IMSettingsCard: View {
                     .font(.caption)
                     .foregroundStyle(FUnlockTheme.State.dangerText.color)
                 Spacer(minLength: 0)
-                InstrumentButton(title: t("im_go_authorize"), kind: .secondary,
-                                 action: openAutomationSettings)
+                Button(t("im_go_authorize")) { openAutomationSettings() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             case .authorized:
                 Text(t("im_authorized"))
                     .font(.caption.weight(.medium))
@@ -128,8 +127,10 @@ struct IMSettingsCard: View {
 
     private var testRow: some View {
         HStack(spacing: FUnlockTheme.Space.xs) {
-            InstrumentButton(title: t("im_send_test"), kind: .secondary,
-                             isEnabled: !isTesting && recipientValid, action: runTest)
+            Button(t("im_send_test")) { runTest() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isTesting || !recipientValid)
             if isTesting {
                 ProgressView().controlSize(.small)
             }

@@ -413,3 +413,50 @@
 "keep_alive_while_present_desc" = "Keeps the display awake while your device is nearby and you have been active within the last 15 minutes; released automatically on timeout or departure.";
 "prefer_native_watch_unlock" = "Prefer Apple Watch unlock";
 "prefer_native_watch_unlock_desc" = "Waits about 1.2 seconds for the system's native Apple Watch unlock before injecting the password.";
+
+/* Phase 2: native pages */
+"settings_section_runtime" = "Runtime & Security";
+"settings_section_proximity" = "Proximity & Unlock";
+"settings_section_locking" = "Leaving & Locking";
+"settings_section_notifications" = "Notifications & Alerts";
+"settings_intruded_hint" = "Send an alert when the Mac is unlocked manually while the paired device is away.";
+"settings_section_profiles" = "Profiles & Scenarios";
+"settings_section_wifi" = "Wi-Fi Automation";
+"settings_section_automation" = "Events & Scripts";
+"settings_section_advanced" = "Advanced";
+"overview_set_unlock_here" = "Set Current Position as Unlock";
+"overview_set_lock_here" = "Set Current Position as Lock";
+"stats_guard_title" = "Protection Stats";
+"stats_estimated_saved" = "Estimated time saved";
+"more_actions" = "More Actions";
+
+/* Phase 3: pause / profile binding / automation */
+"pause_temporarily" = "Pause Temporarily";
+"pause_active" = "Paused";
+"pause_hour" = "For 1 Hour";
+"pause_until_lock" = "Until Next Lock";
+"pause_today" = "For Today";
+"resume_now" = "Resume Now";
+"pause_remaining" = "remaining";
+"scene_profile" = "Scene";
+"profile_binding" = "Wi-Fi Binding";
+"profile_not_bound" = "No Wi-Fi bound";
+"profile_bind_current_wifi" = "Bind Current Wi-Fi";
+"profile_clear_binding" = "Clear Binding";
+"profile_binding_action" = "On This Wi-Fi";
+"profile_action_switch" = "Switch Thresholds";
+"profile_action_pause" = "Pause Automation";
+"automation_actions" = "Built-in Actions";
+"auto_mute_on_lock" = "Mute Audio on Lock";
+"auto_mute_on_lock_desc" = "Mute the default output device when the Mac locks; restore it only if the device is unchanged and still muted by FUnlock.";
+"unlock_sound" = "Play Sound on Unlock";
+"unlock_sound_desc" = "Play a subtle system sound after an unlock succeeds.";
+"shortcut_unlocked" = "Unlocked Shortcut";
+"shortcut_away" = "Away Shortcut";
+"shortcut_lost" = "Lost Signal Shortcut";
+"shortcut_intruded" = "Intruded Shortcut";
+"shortcut_placeholder" = "Shortcut name";
+"shortcut_verify" = "Verify";
+"shortcut_found" = "Shortcut found";
+"shortcut_not_found" = "Shortcut not found";
+"shortcut_hint" = "Runs /usr/bin/shortcuts in the background with a 10-second timeout. Names must match exactly.";

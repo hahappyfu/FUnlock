@@ -73,11 +73,10 @@ struct DiagnosticsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                kpiRow
+            VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
+                guardCard
                 chartsCard
-                header
-                filterChips
+                timelineHeader
                 if filteredEvents.isEmpty {
                     emptyState
                 } else {
@@ -85,9 +84,9 @@ struct DiagnosticsView: View {
                 }
                 clearFooter
             }
-            .padding(.horizontal, FUnlockTheme.Space.md)
-            .padding(.top, FUnlockTheme.Space.sm)
-            .padding(.bottom, FUnlockTheme.Space.lg)
+            .padding(.horizontal, FUnlockTheme.Space.lg)
+            .padding(.top, FUnlockTheme.Space.md)
+            .padding(.bottom, FUnlockTheme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
@@ -95,45 +94,71 @@ struct DiagnosticsView: View {
         }
     }
 
-    // MARK: - KPI
+    // MARK: - KPI（4 列等宽指标带）
 
     private var todayUnlocks: Int { StatsCalculator.todayUnlocks(logger.events) }
     private var todayLocks: Int { StatsCalculator.todayLocks(logger.events) }
     private var thisWeekUnlocks: Int { StatsCalculator.thisWeekUnlocks(logger.events) }
 
-    private var kpiRow: some View {
-        HStack(spacing: FUnlockTheme.Space.sm) {
-            kpiCard(t("stats_today_unlocks"), value: todayUnlocks,
-                    icon: "lock.open.fill", tone: .safe)
-            kpiCard(t("stats_today_locks"), value: todayLocks,
-                    icon: "lock.fill", tone: .amber)
-            kpiCard(t("stats_week_unlocks"), value: thisWeekUnlocks,
-                    icon: "calendar", tone: .neutral)
-        }
-    }
+    private var guardCard: some View {
+        FUnlockCard(padding: FUnlockTheme.Space.md, cornerRadius: FUnlockTheme.Radius.lg) {
+            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
+                Text(t("stats_guard_title"))
+                    .font(.headline)
+                    .foregroundStyle(.primary)
 
-    private func kpiCard(_ title: String, value: Int, icon: String, tone: StatusTone) -> some View {
-        FUnlockCard(padding: FUnlockTheme.Space.sm) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("\(value)")
-                        .font(.title.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
-                    Image(systemName: icon)
-                        .font(.caption)
-                        .foregroundStyle(tone.fillColor)
+                HStack(spacing: 0) {
+                    statBlock(t("stats_today_unlocks"), value: "\(todayUnlocks)",
+                              tone: .safe)
+                    kpiDivider
+                    statBlock(t("stats_week_unlocks"), value: "\(thisWeekUnlocks)",
+                              tone: .neutral)
+                    kpiDivider
+                    statBlock(t("stats_today_locks"), value: "\(todayLocks)",
+                              tone: .amber)
+                    kpiDivider
+                    statBlock(t("stats_estimated_saved"), value: savedTimeText,
+                              tone: .safe, accentValue: true)
                 }
             }
         }
     }
 
+    private var kpiDivider: some View {
+        Rectangle()
+            .fill(FUnlockTheme.Surface.border.color)
+            .frame(width: 1, height: 34)
+            .padding(.horizontal, FUnlockTheme.Space.sm)
+            .accessibilityHidden(true)
+    }
+
+    private func statBlock(_ title: String, value: String, tone: StatusTone,
+                           accentValue: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.title3.monospacedDigit().weight(.semibold))
+                .foregroundStyle(accentValue ? tone.textColor : .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 固定口径估算（每次 5 秒），时长文案交给系统 Duration 本地化
+    private var savedTimeText: String {
+        let seconds = StatsCalculator.estimatedSavedSeconds(unlocks: thisWeekUnlocks)
+        return Duration.seconds(seconds)
+            .formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
+    }
+
     // MARK: - 图表
 
     private var chartsCard: some View {
-        FUnlockCard {
+        softCard {
             VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
                 HStack(spacing: FUnlockTheme.Space.xs) {
                     Text(t("stats_signal_diagnostics"))
@@ -204,55 +229,25 @@ struct DiagnosticsView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - 时间线标题与分段过滤
 
-    private var header: some View {
-        HStack {
+    private var timelineHeader: some View {
+        HStack(spacing: FUnlockTheme.Space.sm) {
             Text(t("diagnostics_subtitle"))
-                .font(.caption)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            Spacer()
-        }
-    }
-
-    // MARK: - 过滤器
-
-    private var filterChips: some View {
-        HStack(spacing: 6) {
-            chipButton(title: t("diagnostics_all"), isSelected: filter == nil) {
-                filter = nil
-            }
-            ForEach(DecisionCategory.allCases, id: \.self) { cat in
-                chipButton(title: t(cat.filterKey), isSelected: filter == cat) {
-                    filter = cat
+                .font(.headline)
+                .foregroundStyle(.primary)
+            Spacer(minLength: FUnlockTheme.Space.xs)
+            Picker("", selection: $filter) {
+                Text(t("diagnostics_all")).tag(DecisionCategory?.none)
+                ForEach(DecisionCategory.allCases, id: \.self) { cat in
+                    Text(t(cat.filterKey)).tag(DecisionCategory?.some(cat))
                 }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
         }
-    }
-
-    private func chipButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? FUnlockTheme.Accent.base.color
-                                            : FUnlockTheme.Text.secondary.color)
-                .padding(.horizontal, FUnlockTheme.Space.sm)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule().fill(isSelected
-                                   ? FUnlockTheme.Accent.base.color.opacity(0.12)
-                                   : FUnlockTheme.Surface.well.color)
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        isSelected ? FUnlockTheme.Accent.base.color.opacity(0.45)
-                                   : FUnlockTheme.Surface.border.color,
-                        lineWidth: 1)
-                )
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .padding(.top, 4)
     }
 
     // MARK: - 时间轴
@@ -296,7 +291,7 @@ struct DiagnosticsView: View {
     }
 
     private func timelineGroup(events: [DecisionEvent]) -> some View {
-        FUnlockCard(padding: FUnlockTheme.Space.xs) {
+        softCard(padding: FUnlockTheme.Space.xs) {
             ZStack(alignment: .topLeading) {
                 Rectangle()
                     .fill(FUnlockTheme.Surface.border.color)
@@ -360,9 +355,9 @@ struct DiagnosticsView: View {
                     }
                     Spacer()
                     if let action = event.reason?.action {
-                        InstrumentButton(title: t(action.labelKey), kind: .secondary) {
-                            perform(action)
-                        }
+                        Button(t(action.labelKey)) { perform(action) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                 }
             }
@@ -411,9 +406,19 @@ struct DiagnosticsView: View {
 
     private var clearFooter: some View {
         HStack {
-            InstrumentButton(title: t("export_diagnostics"), kind: .secondary, action: exportDiagnostics)
+            Button(t("export_diagnostics")) { exportDiagnostics() }
+                .buttonStyle(.bordered)
             Spacer()
-            InstrumentButton(title: t("diagnostics_clear"), kind: .ghost) { logger.clear() }
+            Button(t("diagnostics_clear"), role: .destructive) { logger.clear() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    /// 统一精密卡片容器
+    private func softCard<Content: View>(padding: CGFloat = FUnlockTheme.Space.md,
+                                         @ViewBuilder content: () -> Content) -> some View {
+        FUnlockCard(padding: padding, cornerRadius: FUnlockTheme.Radius.lg) {
+            content()
         }
     }
 

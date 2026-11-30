@@ -129,3 +129,96 @@ final class ScriptRunner: @unchecked Sendable {
         try? process.run()
     }
 }
+
+// MARK: - 快捷指令执行器
+
+/// 零代码自动化：`/usr/bin/shortcuts run`。串行 utility queue、10s 超时、XCTest 下 no-op，
+/// 绝不阻塞解锁主路径。
+/// @unchecked Sendable 依据：全部进程操作在串行 queue 内执行，无可变共享状态
+final class AutomationActionRunner: @unchecked Sendable {
+    static let shared = AutomationActionRunner()
+    private init() {}
+
+    private let queue = DispatchQueue(label: "com.funlock.shortcuts", qos: .utility)
+    private var isTesting: Bool { NSClassFromString("XCTestCase") != nil }
+
+    /// 按事件名执行已配置的快捷指令
+    func run(event: String) {
+        let key: String
+        switch event {
+        case "unlocked": key = "shortcutOnUnlocked"
+        case "away": key = "shortcutOnAway"
+        case "lost": key = "shortcutOnLost"
+        case "intruded": key = "shortcutOnIntruded"
+        default: return
+        }
+        let name = (ConfigStore.shared.string(forKey: key) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        runShortcut(named: name)
+    }
+
+    func runShortcut(named name: String) {
+        guard !isTesting else { return }
+        queue.async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+            process.arguments = ["run", name]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
+            do {
+                try process.run()
+            } catch {
+                AppLog.error(.app, "shortcutRunFailed", [("name", name), ("error", "\(error)")])
+                return
+            }
+            if done.wait(timeout: .now() + 10) == .timedOut {
+                process.terminate()
+                AppLog.error(.app, "shortcutTimeout", [("name", name)])
+                return
+            }
+            if process.terminationStatus != 0 {
+                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(),
+                                    encoding: .utf8) ?? ""
+                AppLog.error(.app, "shortcutRunExit", [
+                    ("name", name),
+                    ("status", "\(process.terminationStatus)"),
+                    ("output", output)
+                ])
+            }
+        }
+    }
+
+    /// 校验快捷指令是否存在（`shortcuts list` 精确匹配），结果回主线程。
+    func validateShortcut(named name: String) async -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isTesting else { return false }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+                process.arguments = ["list"]
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = Pipe()
+                let done = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in done.signal() }
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                if done.wait(timeout: .now() + 10) == .timedOut { process.terminate() }
+                let names = String(data: data, encoding: .utf8)?
+                    .components(separatedBy: .newlines) ?? []
+                let found = names.contains { $0.trimmingCharacters(in: .whitespaces) == trimmed }
+                continuation.resume(returning: found)
+            }
+        }
+    }
+}
