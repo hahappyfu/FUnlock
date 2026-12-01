@@ -11,6 +11,7 @@ public enum DeadlineID: Hashable, Sendable {
     case peripheralConnectTimeout
     case heartbeat
     case signalTimeout
+    case pairingCheck
     case lockConfirm
     case deferredLockRecheck
     case lockVerify
@@ -32,6 +33,7 @@ public enum DeadlineID: Hashable, Sendable {
         .peripheralConnectTimeout,
         .heartbeat,
         .signalTimeout,
+        .pairingCheck,
         .lockConfirm,
         .deferredLockRecheck,
         .lockVerify,

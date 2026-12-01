@@ -27,6 +27,8 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
     var activePollInterval: TimeInterval = 2.0
     var lastEstimatedRSSI: Int = 0
     var lastReadAt = 0.0
+    /// 最近一次监控设备采样时间：用于 UUID 轮换重绑时避免短时间内反复切换
+    private var lastMonitoredSampleAt: Date?
 
     var isActiveModeActive: Bool {
         scanner?.host?.scheduler.isScheduled(.activePoll) == true
@@ -133,8 +135,11 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         let isMonitored: Bool = lock.withLock {
             guard scanner.monitoredUUIDs.contains(peripheral.identifier) else { return false }
             let match = peripheral.identifier == scanner.monitoredUUID
-            if match && scanner.monitoredPeripheral == nil {
-                scanner.monitoredPeripheral = peripheral
+            if match {
+                lastMonitoredSampleAt = Date()
+                if scanner.monitoredPeripheral == nil {
+                    scanner.monitoredPeripheral = peripheral
+                }
             }
             return match
         }
@@ -145,6 +150,40 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         if shouldConnect {
             connectMonitoredPeripheral()
         }
+    }
+
+    /// 绑定设备的 UUID 失效后（macOS 解除配对导致 Apple Watch 随机地址轮换）按身份指纹重新绑定。
+    /// 仅在目标信号足够强（-75 dBm 内）时执行，避免把远处同名/同类型设备误当成本机手表。
+    func handlePotentialRebind(_ peripheral: CBPeripheral, advertisementData: [String: Any], rssi: Int) {
+        guard let scanner = scanner, rssi >= -75 else { return }
+        let storedName = ConfigStore.shared.string(forKey: "deviceName")
+        let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        guard BLEScanner.isLikelySameDevice(
+            storedName: storedName,
+            peripheralName: peripheral.name,
+            localName: localName,
+            manufacturerData: manufacturerData
+        ) else { return }
+
+        let oldUUID: UUID? = lock.withLock {
+            guard let old = scanner.monitoredUUID,
+                  !scanner.monitoredUUIDs.contains(peripheral.identifier) else { return nil }
+            // 同一手表可能同时广播多个地址：刚采到有效样本的 3 秒内不切换，避免反复重绑
+            if let last = lastMonitoredSampleAt, Date().timeIntervalSince(last) < 3 { return nil }
+            scanner.monitoredUUID = peripheral.identifier
+            scanner.monitoredUUIDs = [peripheral.identifier]
+            scanner.monitoredPeripheral = peripheral
+            return old
+        }
+        guard let oldUUID else { return }
+        ConfigStore.shared.set(peripheral.identifier.uuidString, forKey: "device")
+        AppLog.info(.ble, "rebindMonitoredDevice", [
+            ("old", "\(oldUUID)"),
+            ("new", "\(peripheral.identifier)"),
+            ("name", storedName),
+        ])
+        handleMonitoredAdvertisement(peripheral, rssi: rssi)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {

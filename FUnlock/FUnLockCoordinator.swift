@@ -167,6 +167,40 @@ extension FUn {
         }
     }
 
+    /// 配对失效检测独立周期：不依赖一次性 signalTimeout 链，锁屏/睡眠期间仍会持续检查，
+    /// 解锁后由下一次 tick 触发提示；设备恢复后自动静默。
+    func schedulePairingCheck() {
+        scheduler.scheduleAfter(.pairingCheck, interval: Self.pairingCheckInterval)
+    }
+
+    func handlePairingCheckTick() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let (monitored, expired): (Bool, Bool) = self.lock.withLock {
+                let monitored = self.scanner.monitoredUUID != nil
+                let expired = Self.isPairingLikelyExpired(
+                    monitoredUUID: self.scanner.monitoredUUID,
+                    lastRealSampleTime: self.lastRealSampleTime,
+                    monitorStartedAt: self.monitorStartedAt,
+                    now: now
+                )
+                return (monitored, expired)
+            }
+            if expired {
+                Task { @MainActor [weak self] in
+                    self?.delegate?.devicePairingMayHaveExpired()
+                }
+            }
+            if monitored {
+                self.schedulePairingCheck()
+            }
+        }
+    }
+
+    /// 配对失效检查周期（s）；检测阈值本身由 FUn.pairingExpiredThreshold 控制。
+    static let pairingCheckInterval: TimeInterval = 30.0
+
     /// 信号丢失（3 次连续超时）统一复位：清在场标志、有效信号复位到无信号档（-100）、
     /// 通知 UI（rssi 置 nil，与总览「无信号」判据一致），避免菜单栏残留冻结的旧信号值
     func markSignalLost() {

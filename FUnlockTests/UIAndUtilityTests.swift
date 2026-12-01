@@ -595,6 +595,164 @@ final class BLEScannerSignalSanitizeTests: XCTestCase {
         XCTAssertFalse(BLEScanner.shouldDropDiscovery(monitoredUUID: bound, isInList: true, scanMode: false),
                        "目标设备永远放行")
     }
+
+    // MARK: - 绑定设备 UUID 失效后的身份识别（Apple Watch 随机地址轮换）
+
+    func testIsLikelySameDeviceMatchesAppleWatchNearbyInfoWithoutName() {
+        // 真实抓包：系统解除配对后 Apple Watch 广播，CoreBluetooth 名称为 nil
+        let watchData = Data([0x4C, 0x00, 0x10, 0x05, 0x2C, 0x98, 0x09, 0x4C, 0x14])
+        XCTAssertTrue(BLEScanner.isLikelySameDevice(
+            storedName: "傅苹果的Apple Watch",
+            peripheralName: nil,
+            localName: nil,
+            manufacturerData: watchData
+        ))
+        // 系统只广播截短名时也应识别（实际日志出现过 name="Apple Watch"）
+        XCTAssertTrue(BLEScanner.isLikelySameDevice(
+            storedName: "傅苹果的Apple Watch",
+            peripheralName: "Apple Watch",
+            localName: nil,
+            manufacturerData: nil
+        ))
+    }
+
+    func testIsLikelySameDeviceRejectsOtherAppleDevices() {
+        // 非 Watch 设备：即使同为 Apple Nearby Info，也不得按手表指纹匹配
+        let ipadLike = Data([0x4C, 0x00, 0x10, 0x05, 0x32, 0x18, 0x85, 0x9F, 0xA4])
+        XCTAssertFalse(BLEScanner.isLikelySameDevice(
+            storedName: "傅苹果的Apple Watch",
+            peripheralName: nil,
+            localName: nil,
+            manufacturerData: ipadLike
+        ))
+        XCTAssertFalse(BLEScanner.isLikelySameDevice(
+            storedName: "傅苹果的Apple Watch",
+            peripheralName: "AirPods",
+            localName: nil,
+            manufacturerData: nil
+        ))
+    }
+
+    func testIsLikelySameDeviceMatchesExactNameForNonWatchDevices() {
+        XCTAssertTrue(BLEScanner.isLikelySameDevice(
+            storedName: "傅苹果的 AirPods",
+            peripheralName: "傅苹果的 AirPods",
+            localName: nil,
+            manufacturerData: nil
+        ))
+        XCTAssertFalse(BLEScanner.isLikelySameDevice(
+            storedName: "",
+            peripheralName: "傅苹果的 AirPods",
+            localName: nil,
+            manufacturerData: nil
+        ))
+    }
+
+    // MARK: - 绑定设备长期无信号（配对失效）检测与安全提示门卫
+
+    func testIsPairingLikelyExpiredTracksRealSampleTime() {
+        let bound = UUID()
+        let start = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertFalse(
+            FUn.isPairingLikelyExpired(
+                monitoredUUID: nil,
+                lastRealSampleTime: nil,
+                monitorStartedAt: start,
+                now: start.addingTimeInterval(300)
+            ),
+            "未绑定设备不应触发配对失效提示"
+        )
+        XCTAssertFalse(
+            FUn.isPairingLikelyExpired(
+                monitoredUUID: bound,
+                lastRealSampleTime: nil,
+                monitorStartedAt: start,
+                now: start.addingTimeInterval(179)
+            ),
+            "未满 180 秒不应触发"
+        )
+        XCTAssertTrue(
+            FUn.isPairingLikelyExpired(
+                monitoredUUID: bound,
+                lastRealSampleTime: nil,
+                monitorStartedAt: start,
+                now: start.addingTimeInterval(180)
+            ),
+            "绑定后持续 180 秒无真实样本应触发提示"
+        )
+        let recentSample = start.addingTimeInterval(150)
+        XCTAssertFalse(
+            FUn.isPairingLikelyExpired(
+                monitoredUUID: bound,
+                lastRealSampleTime: recentSample,
+                monitorStartedAt: start,
+                now: start.addingTimeInterval(250)
+            ),
+            "距最近一次真实 BLE 样本不足 180 秒不应触发"
+        )
+        XCTAssertTrue(
+            FUn.isPairingLikelyExpired(
+                monitoredUUID: bound,
+                lastRealSampleTime: recentSample,
+                monitorStartedAt: start,
+                now: start.addingTimeInterval(330)
+            ),
+            "距最近一次真实 BLE 样本满 180 秒应触发提示"
+        )
+    }
+
+    func testShouldWarnPairingExpiredRequiresUnlockedAwakePoweredOn() {
+        XCTAssertTrue(
+            AppDelegate.shouldWarnPairingExpired(
+                systemState: .awake,
+                screenState: .unlocked,
+                bluetoothState: .poweredOn,
+                hasMonitoredDevice: true,
+                alreadyNotified: false
+            )
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnPairingExpired(
+                systemState: .awake,
+                screenState: .locked(reason: .manual),
+                bluetoothState: .poweredOn,
+                hasMonitoredDevice: true,
+                alreadyNotified: false
+            ),
+            "锁屏态不得推送配对失效提示"
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnPairingExpired(
+                systemState: .sleeping,
+                screenState: .unlocked,
+                bluetoothState: .poweredOn,
+                hasMonitoredDevice: true,
+                alreadyNotified: false
+            ),
+            "休眠态不得误报"
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnPairingExpired(
+                systemState: .awake,
+                screenState: .unlocked,
+                bluetoothState: .poweredOff,
+                hasMonitoredDevice: true,
+                alreadyNotified: false
+            ),
+            "蓝牙关闭时由蓝牙关闭告警负责，不应重复提示配对失效"
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldWarnPairingExpired(
+                systemState: .awake,
+                screenState: .unlocked,
+                bluetoothState: .poweredOn,
+                hasMonitoredDevice: true,
+                alreadyNotified: true
+            ),
+            "同一失联周期内只提示一次，避免打扰"
+        )
+    }
 }
 
 // MARK: - P1：阈值版本 / 窗口生命周期 / 引导 / 场景哨兵 / 图表刻度 / 脚本隔离 / 密码校验

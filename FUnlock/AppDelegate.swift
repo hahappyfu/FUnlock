@@ -16,6 +16,8 @@ import FUnlockCore
 extension Notification.Name {
     static let menuShowStats = Notification.Name("menuShowStats")
     static let globalHotKeyPressed = Notification.Name("globalHotKeyPressed")
+    /// 点击“配对失效”通知后：切到总览并展开设备发现列表，方便用户重新绑定。
+    static let showDeviceRebind = Notification.Name("com.funlock.showDeviceRebind")
 }
 
 /// 输入活动监测：直接查询系统「距上次任何输入事件的秒数」。
@@ -214,6 +216,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @MainActor func updateRSSI(rssi: Int?, active: Bool) {
         manager.onRSSIUpdated(rssi: rssi, active: active)
+        if rssi != nil && hasNotifiedPairingExpired {
+            hasNotifiedPairingExpired = false
+            UNUserNotificationCenter.current()
+                .removeDeliveredNotifications(withIdentifiers: [Self.pairingExpiredNotificationID])
+        }
         // 连接态以「近期是否收到信号」为准，避免离开后菜单栏长期滞留 Connected
         let alive = rssi != nil && fun.isDeviceSignalAlive()
         if manager.connected != alive {
@@ -313,6 +320,69 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             .removeDeliveredNotifications(withIdentifiers: [Self.bluetoothPowerWarnNotificationID])
     }
 
+    static let pairingExpiredNotificationID = "funlock-pairing-expired"
+    private var hasNotifiedPairingExpired = false
+
+    /// 判断是否应当提示用户「设备长期无信号 / 系统蓝牙配对可能已失效」：
+    /// 仅在系统清醒、屏幕已解锁、蓝牙开启、已绑定设备且本轮失联尚未提醒过时发送；
+    /// 锁屏态不推送、也不做静默自动重绑，避免陌生设备趁锁屏接管。
+    nonisolated static func shouldWarnPairingExpired(
+        systemState: SystemPowerState,
+        screenState: ScreenState,
+        bluetoothState: CBManagerState,
+        hasMonitoredDevice: Bool,
+        alreadyNotified: Bool
+    ) -> Bool {
+        systemState != .sleeping
+            && screenState == .unlocked
+            && bluetoothState == .poweredOn
+            && hasMonitoredDevice
+            && !alreadyNotified
+    }
+
+    @MainActor func devicePairingMayHaveExpired() {
+        let systemState = manager?.state.system ?? .awake
+        let screenState = manager?.state.screen ?? .unlocked
+        let btState = fun.centralMgr?.state ?? .unknown
+        let hasDevice = fun.monitoredUUID != nil
+        guard Self.shouldWarnPairingExpired(
+            systemState: systemState,
+            screenState: screenState,
+            bluetoothState: btState,
+            hasMonitoredDevice: hasDevice,
+            alreadyNotified: hasNotifiedPairingExpired
+        ) else { return }
+
+        hasNotifiedPairingExpired = true
+        let deviceName = manager?.monitoredDeviceName ?? t("default_paired_device")
+        AppLog.info(.ble, "pairingExpiredWarn", [("device", deviceName)])
+        let content = UNMutableNotificationContent()
+        content.title = "FUnlock"
+        content.body = String(format: t("pairing_expired_warn"), deviceName)
+        let req = UNNotificationRequest(
+            identifier: Self.pairingExpiredNotificationID,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    @MainActor private func openSettingsForRebind() {
+        if settingsWindow == nil { setupSettingsWindow() }
+        settingsWindow.center()
+        settingsWindow.makeKeyAndOrderFront(nil)
+        syncLiveProjectionVisibility()
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            self.settingsWindow.makeKey()
+        }
+        fun.startScanning()
+        // 等设置窗口挂载 OverviewView 后再广播，避免切 Tab 与展开动作落在旧视图上。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            NotificationCenter.default.post(name: .showDeviceRebind, object: nil)
+        }
+    }
+
     @MainActor func onDeviceApproached() {
         manager.onDeviceApproached()
     }
@@ -347,6 +417,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                     self.manager?.stateMachine.resetToActive()
                 } else {
                     AppLog.info(.app, "degradedNotificationTapIgnored", [("reason", "sessionLocked")])
+                }
+            }
+        case Self.pairingExpiredNotificationID:
+            // 点击配对失效提示 → 仅在屏幕已解锁时打开设置窗口并开始扫描，由用户手动确认重新绑定
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+                if SystemInteractionService.sessionDictIndicatesUnlocked(dict) {
+                    self.openSettingsForRebind()
+                } else {
+                    AppLog.info(.app, "pairingExpiredNotificationTapIgnored", [("reason", "sessionLocked")])
                 }
             }
         default:

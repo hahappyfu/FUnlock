@@ -49,10 +49,12 @@ protocol FUnDelegate: AnyObject {
     func bluetoothPowerWarn()
     func bluetoothPowerRecovered()
     func onDeviceApproached()
+    func devicePairingMayHaveExpired()
 }
 
 extension FUnDelegate {
     func bluetoothPowerRecovered() {}
+    func devicePairingMayHaveExpired() {}
 }
 
 /// BLE 中央管理器（协调 Facade）。
@@ -148,6 +150,26 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     var lockTimerStartedAt: Date = .distantPast
     var pollIntervalBeforeLockTimer: TimeInterval = 2.0
     var lockTimerExtended = false
+    /// 真实 BLE 采样时间戳与监控起始时间（不受 lockOnIdle 键鼠活跃复位影响），
+    /// 用于检测绑定设备长期完全无信号（如 macOS 解除配对导致随机地址轮换、旧 UUID 失效）
+    var lastRealSampleTime: Date?
+    var monitorStartedAt: Date = Date()
+
+    /// 绑定设备持续无真实 BLE 样本超过该阈值后，提示用户检查蓝牙配对并手动重新绑定
+    static let pairingExpiredThreshold: TimeInterval = 180.0
+
+    /// 纯判断：已绑定设备是否长时间未收到任何真实 BLE 采样（不静默自动重绑，仅用于触发用户提示）
+    static func isPairingLikelyExpired(
+        monitoredUUID: UUID?,
+        lastRealSampleTime: Date?,
+        monitorStartedAt: Date,
+        now: Date,
+        threshold: TimeInterval = pairingExpiredThreshold
+    ) -> Bool {
+        guard monitoredUUID != nil else { return false }
+        let baseline = lastRealSampleTime ?? monitorStartedAt
+        return now.timeIntervalSince(baseline) >= threshold
+    }
 
     func scanForPeripherals() {
         scanner.scanForPeripherals()
@@ -176,7 +198,9 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
 
             // 重置所有共享状态
             scanner.monitoredUUID = uuid
-            scanner.scanMode = true
+            // 已绑定设备直接进入监控态；scanMode 只属于用户手动「更换设备」的发现流程。
+            // 若此处置 true，绑定设备长期无信号时会永久停留在发现模式（连接所有周边设备）。
+            scanner.scanMode = false
             // presence 不强制置 true：绑定后须信号实际达到解锁阈值（checkProximity）才标记在场，
             // 避免"设备从未靠近"（如忘带手表）时因 presence 残留触发锁屏
             presence = false
@@ -186,7 +210,10 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             scanner.handler.lastEstimatedRSSI = 0
             signalLostCount = 0
             pipeline.reset()
-            lastReceiveTime = Date()
+            let now = Date()
+            lastReceiveTime = now
+            lastRealSampleTime = nil
+            monitorStartedAt = now
             effectiveRSSI = -60.0
             displayRSSI = -60.0
             smoothedRSSIValue = -100.0
@@ -200,10 +227,12 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         scheduler.cancel(.activePoll)
         scheduler.cancel(.peripheralConnectTimeout)
         scheduler.cancel(.signalTimeout)
+        scheduler.cancel(.pairingCheck)
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
 
         resetSignalTimer()
+        schedulePairingCheck()
         cancelHeartbeat()
 
         // BLE 操作在锁外（CBCentralManager 在 bleQueue 执行）
@@ -224,6 +253,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
 
     func invalidateAllTimers() {
         scheduler.cancel(.signalTimeout)
+        scheduler.cancel(.pairingCheck)
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
         lock.withLock {
@@ -280,6 +310,8 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         switch id {
         case .signalTimeout:
             handleSignalTimeoutTick()
+        case .pairingCheck:
+            handlePairingCheckTick()
         case .heartbeat:
             handleHeartbeatTick()
         case .lockConfirm:
@@ -317,6 +349,9 @@ extension FUn {
         // 恢复供电后重置告警资格，并通知宿主清除已投递的蓝牙关闭通知；
         // 真正告警仍由 scannerDidPowerOff 的 60s 限频控制
         lock.withLock { powerWarn = true }
+        if lock.withLock({ powerWarn && scanner.monitoredUUID != nil }) {
+            schedulePairingCheck()
+        }
         Task { @MainActor [weak self] in
             self?.delegate?.bluetoothPowerRecovered()
         }

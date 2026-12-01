@@ -135,6 +135,9 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: .menuShowStats)) { _ in
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { selectedTab = .diagnostics }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showDeviceRebind)) { _ in
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { selectedTab = .overview }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
         }

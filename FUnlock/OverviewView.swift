@@ -41,6 +41,15 @@ struct OverviewView: View {
                 isDeviceListExpanded = false
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showDeviceRebind)) { _ in
+            // 配对失效通知点击后：展开设备列表并开始扫描，用户可直接选择新 UUID。
+            if !isDeviceListExpanded {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    isDeviceListExpanded = true
+                }
+            }
+            startScan()
+        }
         .alert(t("unbind_confirm_title"), isPresented: $showUnbindConfirm) {
             Button(t("ok"), role: .destructive) {
                 manager.unbindDevice()

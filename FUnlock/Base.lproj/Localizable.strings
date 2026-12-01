@@ -460,3 +460,4 @@
 "shortcut_found" = "Shortcut found";
 "shortcut_not_found" = "Shortcut not found";
 "shortcut_hint" = "Runs /usr/bin/shortcuts in the background with a 10-second timeout. Names must match exactly.";
+"pairing_expired_warn" = "No signal from \"%@\" for a while. If it is nearby, macOS Bluetooth pairing may have expired—click to open FUnlock and re-bind.";

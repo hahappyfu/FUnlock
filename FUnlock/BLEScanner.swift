@@ -99,6 +99,32 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         !scanMode && monitoredUUID != nil && !isInList
     }
 
+    /// 绑定设备是否与本次广播是同一台设备。
+    /// 用途：macOS 解除 BLE 配对后，Apple Watch 的随机地址会轮换，CoreBluetooth 为每个地址
+    /// 分配新的 UUID 且不提供名称，只能按 Apple Nearby Info 广播指纹识别（4c 00 10 05 ?? 98）。
+    /// 非 Watch 设备（如 AirPods/iPad）仍可按广播名称精确匹配。
+    static func isLikelySameDevice(
+        storedName: String?,
+        peripheralName: String?,
+        localName: String?,
+        manufacturerData: Data?
+    ) -> Bool {
+        guard let storedName, !storedName.isEmpty else { return false }
+        // 名称可能被系统截短（如 "Apple Watch" vs "傅苹果的Apple Watch"），双向包含即视为同名
+        for name in [peripheralName, localName].compactMap({ $0 }) where !name.isEmpty {
+            if name == storedName
+                || storedName.localizedCaseInsensitiveContains(name)
+                || name.localizedCaseInsensitiveContains(storedName) {
+                return true
+            }
+        }
+        guard storedName.localizedCaseInsensitiveContains("watch") else { return false }
+        guard let manufacturerData, manufacturerData.count >= 6 else { return false }
+        let bytes = [UInt8](manufacturerData)
+        return bytes[0] == 0x4C && bytes[1] == 0x00 && bytes[2] == 0x10
+            && bytes[3] == 0x05 && bytes[5] == 0x98
+    }
+
     // MARK: - 扫描 / 监控生命周期
 
     /// 当前扫描是否需要 AllowDuplicates（调用方必须持锁）。
@@ -285,6 +311,11 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
 
         // 监控设备分支：上报宿主并确保连接（见 BLEPeripheralHandler）
         handler.handleMonitoredAdvertisement(peripheral, rssi: rssi)
+
+        // 绑定设备可能因系统蓝牙解绑而更换 UUID（Apple Watch 随机地址轮换）：按身份指纹重新绑定
+        if !monitorInfo.scanMode, monitorInfo.monitoredUUID != nil, !monitorInfo.isInList {
+            handler.handlePotentialRebind(peripheral, advertisementData: advertisementData, rssi: rssi)
+        }
 
         // 优化 1：监控模式下，非目标设备直接丢弃；扫描模式（更换设备）必须放行
         if Self.shouldDropDiscovery(monitoredUUID: monitorInfo.monitoredUUID,

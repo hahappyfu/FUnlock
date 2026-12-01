@@ -98,6 +98,7 @@ extension FUn {
             scanner.handler.activePollInterval = 2.0
             scanner.handler.lastEstimatedRSSI = 0
             pipeline.reset()
+            lastRealSampleTime = nil
             effectiveRSSI = -60.0
             displayRSSI = -60.0
             smoothedRSSIValue = -100.0
@@ -113,7 +114,10 @@ extension FUn {
     func updateMonitoredPeripheral(_ rssi: Int) {
         let now = Date()
         // 预唤醒观测（阶段 1）：监测广播采样断流缺口，帮助定位休眠期扫描停顿成因
-        let lastReceive = lock.withLock { lastReceiveTime }
+        let lastReceive: Date = lock.withLock {
+            lastRealSampleTime = now
+            return lastReceiveTime
+        }
         let gap = now.timeIntervalSince(lastReceive)
         if gap >= 30.0 {
             AppLog.info(.ble, "scanGap", [("gap", String(format: "%.1fs", gap))])
