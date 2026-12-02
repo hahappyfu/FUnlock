@@ -596,58 +596,6 @@ final class BLEScannerSignalSanitizeTests: XCTestCase {
                        "目标设备永远放行")
     }
 
-    // MARK: - 绑定设备 UUID 失效后的身份识别（Apple Watch 随机地址轮换）
-
-    func testIsLikelySameDeviceMatchesAppleWatchNearbyInfoWithoutName() {
-        // 真实抓包：系统解除配对后 Apple Watch 广播，CoreBluetooth 名称为 nil
-        let watchData = Data([0x4C, 0x00, 0x10, 0x05, 0x2C, 0x98, 0x09, 0x4C, 0x14])
-        XCTAssertTrue(BLEScanner.isLikelySameDevice(
-            storedName: "傅苹果的Apple Watch",
-            peripheralName: nil,
-            localName: nil,
-            manufacturerData: watchData
-        ))
-        // 系统只广播截短名时也应识别（实际日志出现过 name="Apple Watch"）
-        XCTAssertTrue(BLEScanner.isLikelySameDevice(
-            storedName: "傅苹果的Apple Watch",
-            peripheralName: "Apple Watch",
-            localName: nil,
-            manufacturerData: nil
-        ))
-    }
-
-    func testIsLikelySameDeviceRejectsOtherAppleDevices() {
-        // 非 Watch 设备：即使同为 Apple Nearby Info，也不得按手表指纹匹配
-        let ipadLike = Data([0x4C, 0x00, 0x10, 0x05, 0x32, 0x18, 0x85, 0x9F, 0xA4])
-        XCTAssertFalse(BLEScanner.isLikelySameDevice(
-            storedName: "傅苹果的Apple Watch",
-            peripheralName: nil,
-            localName: nil,
-            manufacturerData: ipadLike
-        ))
-        XCTAssertFalse(BLEScanner.isLikelySameDevice(
-            storedName: "傅苹果的Apple Watch",
-            peripheralName: "AirPods",
-            localName: nil,
-            manufacturerData: nil
-        ))
-    }
-
-    func testIsLikelySameDeviceMatchesExactNameForNonWatchDevices() {
-        XCTAssertTrue(BLEScanner.isLikelySameDevice(
-            storedName: "傅苹果的 AirPods",
-            peripheralName: "傅苹果的 AirPods",
-            localName: nil,
-            manufacturerData: nil
-        ))
-        XCTAssertFalse(BLEScanner.isLikelySameDevice(
-            storedName: "",
-            peripheralName: "傅苹果的 AirPods",
-            localName: nil,
-            manufacturerData: nil
-        ))
-    }
-
     // MARK: - 绑定设备长期无信号（配对失效）检测与安全提示门卫
 
     func testIsPairingLikelyExpiredTracksRealSampleTime() {

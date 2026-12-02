@@ -460,4 +460,4 @@
 "shortcut_found" = "已找到快捷指令";
 "shortcut_not_found" = "未找到快捷指令";
 "shortcut_hint" = "后台执行 /usr/bin/shortcuts，10 秒超时；名称需完全一致。";
-"pairing_expired_warn" = "已长时间未收到「%@」的信号。若设备就在身边，可能是系统蓝牙配对已失效，点击打开 FUnlock 重新绑定。";
+"pairing_expired_warn" = "已长时间未收到「%@」的信号。若设备就在身边，请先在系统蓝牙中重新配对，再点击打开 FUnlock 重新选择设备。";
