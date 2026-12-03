@@ -82,6 +82,64 @@ public enum SignalHysteresisEngine {
         }
     }
 
+    // MARK: - 分层锁定判定（遮挡横盘 / 持续下探 / 深衰落）
+
+    /// 浅衰落与深衰落分界（dB）：低于锁定阈值超过该深度视为真实离场。
+    public static let deepFadeDepth = 12.0
+    /// 横盘判定斜率（dBm/s）：slope ≥ 此值视为信号不再持续下探。
+    public static let plateauSlopeThreshold = -0.8
+    /// 浅衰落横盘时的确认窗（s）：连接存活且信号横盘时按遮挡处理。
+    public static let plateauLockTimeout: TimeInterval = 20.0
+    /// 深衰落时的快锁确认窗（s）。
+    public static let deepFadeLockTimeout: TimeInterval = 4.0
+
+    public enum LockFadeKind: String, Equatable, Sendable {
+        case plateau
+        case falling
+        case deep
+    }
+
+    /// 按「跌落深度 + 斜率」分类锁屏场景：
+    /// - deep：低于锁定阈值 ≥ deepFadeDepth，视为真实离场；
+    /// - plateau：浅衰落且斜率平缓，视为手腕遮挡/身体阻挡；
+    /// - falling：浅衰落但仍在持续下探，视为正在走远。
+    public static func lockFadeKind(effectiveRSSI: Double, lockThreshold: Int, slope: Double) -> LockFadeKind {
+        let depth = Double(lockThreshold) - effectiveRSSI
+        if depth >= deepFadeDepth { return .deep }
+        if slope >= plateauSlopeThreshold { return .plateau }
+        return .falling
+    }
+
+    /// 分层锁屏超时：横盘慢锁、下探标准锁、深衰落快锁。
+    /// base 来自用户配置（默认 15s）；横盘至少 20s，下探最多 10s，深衰落 4s。
+    public static func lockTimeout(effectiveRSSI: Double, lockThreshold: Int,
+                                   slope: Double, base: TimeInterval) -> TimeInterval {
+        switch lockFadeKind(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold, slope: slope) {
+        case .plateau:
+            return max(base, plateauLockTimeout)
+        case .falling:
+            return min(base, 10.0)
+        case .deep:
+            return min(base, deepFadeLockTimeout)
+        }
+    }
+
+    /// 输入活跃余温：15s 内强保护；15-45s 只保护浅衰落，深衰落仍允许快锁。
+    public static func shouldSuppressLockForUserActivity(
+        idleSeconds: TimeInterval, effectiveRSSI: Double, lockThreshold: Int
+    ) -> Bool {
+        if idleSeconds < 15.0 { return true }
+        if idleSeconds < 45.0 {
+            return Double(lockThreshold) - effectiveRSSI < deepFadeDepth
+        }
+        return false
+    }
+
+    /// 断连确认窗：断连前已在弱信号区（低于解锁阈值 5dB）→ 5s 快锁；近场闪断 → 10s 宽限。
+    public static func disconnectLockTimeout(preDisconnectRSSI: Double, unlockRSSI: Int) -> TimeInterval {
+        preDisconnectRSSI < Double(unlockRSSI) - 5.0 ? 5.0 : 10.0
+    }
+
     /// 方案 A：信号是否处于接近窗口（有效信号进入 [threshold-window, threshold)）
     public static func isNearThreshold(_ effectiveRSSI: Double, threshold: Double) -> Bool {
         effectiveRSSI >= threshold - proximityPollWindow && effectiveRSSI < threshold

@@ -36,11 +36,16 @@ class InputActivityMonitor {
         self.idleTimeProvider = idleTimeProvider
     }
 
+    /// 距上次任意输入事件的秒数；查询异常时返回无穷大（按不活跃处理）。
+    var idleSeconds: TimeInterval {
+        let idle = idleTimeProvider()
+        return idle.isFinite && idle >= 0 ? idle : .infinity
+    }
+
     /// 活跃判定：窗口 > 0、idle 有效（有限且非负）且小于窗口。
     /// 任何查询异常都保守返回 false，绝不因监测失效而永久阻止锁屏。
     var isActive: Bool {
-        let idle = idleTimeProvider()
-        return activityWindow > 0 && idle.isFinite && idle >= 0 && idle < activityWindow
+        activityWindow > 0 && idleSeconds < activityWindow
     }
 
     /// 保留原公开接口：本实现无需要安装/卸载的系统资源，调用为幂等空操作。
@@ -229,6 +234,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         updateStatusBarIcon()
     }
 
+    @MainActor func autoRebindVerified(uuid: UUID, name: String) {
+        manager.applyAutoRebind(uuid: uuid, name: name)
+    }
+
     @MainActor func updatePresence(presence: Bool, reason: String) {
         // presence 翻转只刷新图标；靠近解锁动作统一由 FUnDelegate.onDeviceApproached 承载——
         // 此处再转调 manager.onDeviceApproached() 会让首次靠近触发两次解锁派发（双包装修复）
@@ -321,7 +330,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     static let pairingExpiredNotificationID = "funlock-pairing-expired"
+    /// 自动重绑宽限期（s）：期间静默尝试，超时仍未恢复才提示用户
+    static let autoRebindGracePeriod: TimeInterval = 60.0
     private var hasNotifiedPairingExpired = false
+    private var rebindArmedAt: Date?
 
     /// 判断是否应当提示用户「设备长期无信号 / 系统蓝牙配对可能已失效」：
     /// 仅在系统清醒、屏幕已解锁、蓝牙开启、已绑定设备且本轮失联尚未提醒过时发送；
@@ -352,6 +364,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             hasMonitoredDevice: hasDevice,
             alreadyNotified: hasNotifiedPairingExpired
         ) else { return }
+
+        // 先静默自动重绑（GATT 型号验证，仅近场 Apple 广播）：宽限期内恢复则不打扰用户
+        if !fun.autoRebindArmed {
+            rebindArmedAt = Date()
+            fun.armAutoRebind()
+            return
+        }
+        if let armedAt = rebindArmedAt,
+           Date().timeIntervalSince(armedAt) < Self.autoRebindGracePeriod {
+            return
+        }
 
         hasNotifiedPairingExpired = true
         let deviceName = manager?.monitoredDeviceName ?? t("default_paired_device")

@@ -596,6 +596,33 @@ final class BLEScannerSignalSanitizeTests: XCTestCase {
                        "目标设备永远放行")
     }
 
+    // MARK: - 自动重绑候选验证（GATT 型号指纹）
+
+    func testIsWatchModelAcceptsWatchIdentifiers() {
+        XCTAssertTrue(BLEScanner.isWatchModel("Watch6,7"))
+        XCTAssertTrue(BLEScanner.isWatchModel("Watch1,1"))
+    }
+
+    func testIsWatchModelRejectsOtherDevices() {
+        XCTAssertFalse(BLEScanner.isWatchModel("iPhone15,3"))
+        XCTAssertFalse(BLEScanner.isWatchModel("MacBookPro15,2"))
+        XCTAssertFalse(BLEScanner.isWatchModel(nil))
+        XCTAssertFalse(BLEScanner.isWatchModel(""))
+    }
+
+    func testAutoRebindCandidateRequiresArmedWatchModelAndDifferentDevice() {
+        let bound = UUID()
+        let candidate = UUID()
+        XCTAssertTrue(BLEScanner.shouldAcceptAutoRebindCandidate(
+            monitoredUUID: bound, candidateId: candidate, model: "Watch6,7", autoRebindActive: true))
+        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
+            monitoredUUID: bound, candidateId: candidate, model: "Watch6,7", autoRebindActive: false))
+        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
+            monitoredUUID: bound, candidateId: candidate, model: "iPhone15,3", autoRebindActive: true))
+        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
+            monitoredUUID: bound, candidateId: bound, model: "Watch6,7", autoRebindActive: true))
+    }
+
     // MARK: - 绑定设备长期无信号（配对失效）检测与安全提示门卫
 
     func testIsPairingLikelyExpiredTracksRealSampleTime() {

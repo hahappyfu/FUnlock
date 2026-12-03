@@ -564,10 +564,19 @@ final class FUnManager {
     }
 
     func selectDevice(_ device: DeviceSnapshot) {
-        fun.startMonitor(uuid: device.uuid)
-        monitoredDeviceName = device.name
-        prefs.set(device.uuid.uuidString, forKey: "device")
-        prefs.set(device.name, forKey: "deviceName")
+        persistDeviceSelection(uuid: device.uuid, name: device.name)
+    }
+
+    /// 自动重绑验证通过（GATT 型号 Watch*）：静默切换绑定并持久化，用户无感
+    func applyAutoRebind(uuid: UUID, name: String) {
+        persistDeviceSelection(uuid: uuid, name: name)
+    }
+
+    private func persistDeviceSelection(uuid: UUID, name: String) {
+        fun.startMonitor(uuid: uuid)
+        monitoredDeviceName = name
+        prefs.set(uuid.uuidString, forKey: "device")
+        prefs.set(name, forKey: "deviceName")
     }
 
     func unbindDevice() {

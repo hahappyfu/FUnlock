@@ -23,7 +23,7 @@ final class EngineReducerLockAndSessionTests: XCTestCase {
         // Sharp single-sample drop with 8s prior poll interval -> crosses < -80, starts lockConfirm, probes RSSI
         state.activePollInterval = 8.0
         now.addTimeInterval(8.0)
-        let dropEffects = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -95, source: .connected, idleSeconds: 30), config: config, now: now)
+        let dropEffects = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -100, source: .connected, idleSeconds: 30), config: config, now: now)
         XCTAssertTrue(dropEffects.contains(.probeRSSIImmediately))
         guard let firstDeadline = state.deadlines[.lockConfirm] else {
             return XCTFail("Missing lockConfirm deadline")
@@ -200,10 +200,12 @@ final class EngineReducerLockAndSessionTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(state.effectiveRSSI, -80.0)
         now.addTimeInterval(2.0)
-        _ = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -95, source: .connected, idleSeconds: 30), config: config, now: now)
+        _ = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -100, source: .connected, idleSeconds: 30), config: config, now: now)
+        now.addTimeInterval(1.0)
+        _ = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -100, source: .connected, idleSeconds: 30), config: config, now: now)
         guard let lockAt = state.deadlines[.lockConfirm] else { return XCTFail("Missing lockConfirm") }
         // Confirming probe sample arrives 0.5s later so first lockConfirm fire settles instead of extending
-        _ = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -95, source: .connected, idleSeconds: 30), config: config, now: now.addingTimeInterval(0.5))
+        _ = EngineReducer.reduce(state: &state, event: .bleSample(rssi: -100, source: .connected, idleSeconds: 30), config: config, now: now.addingTimeInterval(0.5))
 
         now = lockAt
         let blockedEffects = EngineReducer.reduce(

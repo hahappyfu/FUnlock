@@ -278,16 +278,17 @@ extension FUn {
             if heartbeatLogGate.shouldLog(nearThreshold: nearThreshold, hasTimer: hasTimer, inputActive: inputActive) {
                 AppLog.debug(.lock, "heartbeat", [("eff", String(format: "%.1f", eff)), ("threshold", "\(Int(threshold))"), ("hasTimer", "\(hasTimer)"), ("graceElapsed", String(format: "%.1f", graceElapsed)), ("inputActive", "\(inputActive)")])
             }
-            if eff < threshold && !hasTimer && graceElapsed >= self.proximityGracePeriod {
-                let lockOnIdle = ConfigStore.shared.bool(forKey: "lockOnIdle", default: true)
-                if lockOnIdle && inputActive {
+            if eff < threshold && graceElapsed >= self.proximityGracePeriod {
+                if hasTimer {
+                    self.reevaluateLockTimer(effectiveRSSI: eff, lockThreshold: Int(threshold))
+                } else if self.shouldSuppressLockForUserActivity(effectiveRSSI: eff, lockThreshold: Int(threshold)) {
                     self.lock.withLock {
                         self.lastReceiveTime = Date()
                         self.pipeline.decayBaseline = Date()
                     }
                 } else {
                     AppLog.info(.lock, "heartbeatLockTimerStart", [("effectiveRSSI", "\(Int(eff))"), ("threshold", "\(Int(threshold))")])
-                    self.startLockTimer()
+                    self.startLockTimer(effectiveRSSI: eff, lockThreshold: Int(threshold))
                 }
             }
             let newInterval = self.computeHeartbeatInterval()
@@ -330,38 +331,101 @@ extension FUn {
     }
 
     // MARK: - Lock timer (shared by updateMonitoredPeripheral and heartbeat)
-    /// 方案 C：按下降斜率计算锁屏超时 —— 陡降（slope ≤ -fastSlopeThreshold）→ fastLockTimeout；
-    /// 缓降/平稳（slope ≥ -mildSlopeThreshold）→ base；中间线性插值
+    /// 旧方案 C 的斜率插值保留给兼容测试；运行时使用下面的分层锁屏超时。
     static func lockTimeout(slope: Double, base: TimeInterval = 5.0) -> TimeInterval {
         SignalHysteresisEngine.lockTimeout(slope: slope, base: base)
     }
 
-    private func startLockTimer() {
-        // 方案 C：锁屏超时随下降斜率自适应
-        let timeout: TimeInterval = lock.withLock {
-            let slope = pipeline.smoothedSlope
+    /// 分层锁屏超时：浅衰落横盘 20s、下探 10s、深衰落 4s。
+    private func lockTimeout(effectiveRSSI: Double, lockThreshold: Int) -> TimeInterval {
+        let slope = lock.withLock { pipeline.smoothedSlope }
+        return SignalHysteresisEngine.lockTimeout(
+            effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold,
+            slope: slope, base: proximityTimeout)
+    }
+
+    private func startLockTimer(effectiveRSSI: Double, lockThreshold: Int) {
+        let timeout = lockTimeout(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold)
+        lock.withLock {
             lockTimerStartedAt = Date()
+            lockTimerDuration = timeout
             pollIntervalBeforeLockTimer = scanner.handler.activePollInterval
             lockTimerExtended = false
-            return Self.lockTimeout(slope: slope, base: proximityTimeout)
+            lockTimerStartedByDisconnect = false
+            lockTimerBypassInputWarm = false
         }
         scheduler.scheduleAfter(.lockConfirm, interval: timeout)
         // 立即补采一次：让单样本骤降在定时器到期前拿到确认样本
         scanner.handler.triggerImmediateRSSIProbe()
     }
 
+    /// 信号加深时缩短已有锁计时器（横盘 20s → 深衰落 4s）；只缩不延长。
+    private func reevaluateLockTimer(effectiveRSSI: Double, lockThreshold: Int) {
+        let (startedAt, duration, byDisconnect) = lock.withLock {
+            (lockTimerStartedAt, lockTimerDuration, lockTimerStartedByDisconnect)
+        }
+        guard !byDisconnect, startedAt != .distantPast, duration > 0 else { return }
+        let desired = lockTimeout(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold)
+        let elapsed = Date().timeIntervalSince(startedAt)
+        guard desired < duration - 0.5 else { return }
+        lock.withLock { lockTimerDuration = desired }
+        scheduler.scheduleAfter(.lockConfirm, interval: max(0.1, desired - elapsed))
+        AppLog.info(.lock, "lockTimerShortened", [
+            ("eff", String(format: "%.1f", effectiveRSSI)),
+            ("threshold", "\(lockThreshold)"),
+            ("from", String(format: "%.1fs", duration)),
+            ("to", String(format: "%.1fs", desired)),
+        ])
+    }
+
+    /// 断连确认：弱信号断连 5s、近场闪断 10s；断连期间忽略陈旧 RSSI，重连采样会取消计时器。
+    func startDisconnectLockTimer(preDisconnectRSSI: Double, timeout: TimeInterval) {
+        let now = Date()
+        lock.withLock {
+            lockTimerStartedAt = now
+            lockTimerDuration = timeout
+            pollIntervalBeforeLockTimer = scanner.handler.activePollInterval
+            lockTimerExtended = true
+            lockTimerStartedByDisconnect = true
+            lockTimerBypassInputWarm = true
+            lastReceiveTime = now
+        }
+        scheduler.scheduleAfter(.lockConfirm, interval: timeout)
+        AppLog.info(.lock, "disconnectLockTimerStart", [
+            ("preEff", String(format: "%.1f", preDisconnectRSSI)),
+            ("timeout", String(format: "%.1fs", timeout)),
+        ])
+    }
+
+    /// 输入余温：15s 内全拦；15-45s 只拦浅衰落，深衰落/断连仍可快锁。
+    private func shouldSuppressLockForUserActivity(
+        effectiveRSSI: Double, lockThreshold: Int, bypass: Bool = false
+    ) -> Bool {
+        guard !bypass, ConfigStore.shared.bool(forKey: "lockOnIdle", default: true) else { return false }
+        return SignalHysteresisEngine.shouldSuppressLockForUserActivity(
+            idleSeconds: userIdleSeconds,
+            effectiveRSSI: effectiveRSSI,
+            lockThreshold: lockThreshold
+        )
+    }
+
     /// 仅在 lock 内调用：复位结算守卫。
     private func clearProximityTimerLocked() {
         lockTimerStartedAt = .distantPast
         lockTimerExtended = false
+        lockTimerDuration = 0
+        lockTimerStartedByDisconnect = false
+        lockTimerBypassInputWarm = false
     }
 
     /// 锁屏计时器触发：先做单样本结算守卫，再执行常规阈值/输入/冷静期判定。
     func handleLockTimerFire() {
         bleQueue.async { [weak self] in
             guard let self else { return }
-            let (startedAt, pollBefore, extended, lastRecv) = self.lock.withLock {
-                (self.lockTimerStartedAt, self.pollIntervalBeforeLockTimer, self.lockTimerExtended, self.lastReceiveTime)
+            let (startedAt, pollBefore, extended, lastRecv, startedByDisconnect, bypassWarm, linkConnected) = self.lock.withLock {
+                (self.lockTimerStartedAt, self.pollIntervalBeforeLockTimer, self.lockTimerExtended, self.lastReceiveTime,
+                 self.lockTimerStartedByDisconnect, self.lockTimerBypassInputWarm,
+                 self.scanner.monitoredPeripheral?.state == .connected)
             }
             guard startedAt != .distantPast else { return }
             let elapsed = Self.lockTimerSilenceElapsed(now: Date(), lastReceiveTime: lastRecv)
@@ -382,14 +446,28 @@ extension FUn {
             let nowEff = self.getEffectiveRSSI()
             let (uRSSI, lRSSI, nowPresence) = self.lock.withLock { (self._unlockRSSI, self._lockRSSI, self.presence) }
             let nowThreshold = Double(SignalHysteresisEngine.resolvedLockThreshold(unlockRSSI: uRSSI, lockRSSI: lRSSI))
-            AppLog.info(.lock, "lockTimerFired", [("eff", String(format: "%.1f", nowEff)), ("threshold", "\(Int(nowThreshold))"), ("presence", "\(nowPresence)"), ("lockOnIdle", "\(lockOnIdle)"), ("inputActive", "\(self.isUserInputActive)"), ("effAboveThreshold", "\(nowEff >= nowThreshold)")])
-            if nowEff >= nowThreshold {
+            let linkDisconnected = startedByDisconnect && !linkConnected
+            AppLog.info(.lock, "lockTimerFired", [
+                ("eff", String(format: "%.1f", nowEff)),
+                ("threshold", "\(Int(nowThreshold))"),
+                ("presence", "\(nowPresence)"),
+                ("lockOnIdle", "\(lockOnIdle)"),
+                ("inputActive", "\(self.isUserInputActive)"),
+                ("effAboveThreshold", "\(nowEff >= nowThreshold)"),
+                ("linkConnected", "\(linkConnected)"),
+                ("startedByDisconnect", "\(startedByDisconnect)"),
+            ])
+            if !linkDisconnected && nowEff >= nowThreshold {
                 AppLog.info(.lock, "lockTimerSkipped", [("reason", "signalRecovered"), ("eff", String(format: "%.1f", nowEff)), ("threshold", "\(Int(nowThreshold))")])
                 self.lock.withLock { self.clearProximityTimerLocked() }
                 return
             }
-            if lockOnIdle && self.isUserInputActive {
-                AppLog.info(.lock, "lockTimerDeferred", [("reason", "inputActive")])
+            if self.shouldSuppressLockForUserActivity(
+                effectiveRSSI: nowEff,
+                lockThreshold: Int(nowThreshold),
+                bypass: bypassWarm || linkDisconnected
+            ) {
+                AppLog.info(.lock, "lockTimerDeferred", [("reason", "inputWarm"), ("idleSeconds", String(format: "%.1f", self.userIdleSeconds))])
                 self.lock.withLock {
                     self.clearProximityTimerLocked()
                     self.lastReceiveTime = Date()
@@ -449,16 +527,39 @@ extension FUn {
                     return
                 }
                 let lockOnIdle = ConfigStore.shared.bool(forKey: "lockOnIdle", default: true)
-                if lockOnIdle && isUserInputActive {
-                    AppLog.info(.lock, "lockBlocked", [("reason", "userInputActive"), ("lockOnIdle", "\(lockOnIdle)"), ("inputActive", "\(isUserInputActive)")])
+                if self.shouldSuppressLockForUserActivity(
+                    effectiveRSSI: effectiveRSSI, lockThreshold: decision.lockThreshold
+                ) {
+                    AppLog.info(.lock, "lockBlocked", [
+                        ("reason", "inputWarm"),
+                        ("idleSeconds", String(format: "%.1f", self.userIdleSeconds)),
+                        ("lockOnIdle", "\(lockOnIdle)"),
+                    ])
                     lock.withLock {
                         lastReceiveTime = Date()
                         pipeline.decayBaseline = Date()
                     }
                 } else {
-                    AppLog.info(.lock, "lockTimerStart", [("trigger", "allGuardsPassed")])
-                    startLockTimer()
+                    let fade = SignalHysteresisEngine.lockFadeKind(
+                        effectiveRSSI: effectiveRSSI,
+                        lockThreshold: decision.lockThreshold,
+                        slope: lock.withLock { pipeline.smoothedSlope }
+                    )
+                    let timeout = self.lockTimeout(
+                        effectiveRSSI: effectiveRSSI,
+                        lockThreshold: decision.lockThreshold
+                    )
+                    AppLog.info(.lock, "lockTimerStart", [
+                        ("trigger", "allGuardsPassed"),
+                        ("fade", fade.rawValue),
+                        ("eff", String(format: "%.1f", effectiveRSSI)),
+                        ("threshold", "\(decision.lockThreshold)"),
+                        ("timeout", String(format: "%.1fs", timeout)),
+                    ])
+                    startLockTimer(effectiveRSSI: effectiveRSSI, lockThreshold: decision.lockThreshold)
                 }
+            } else if curPresence && hasTimer {
+                self.reevaluateLockTimer(effectiveRSSI: effectiveRSSI, lockThreshold: decision.lockThreshold)
             } else {
                 AppLog.debug(.lock, "applyLockTimerSkipped", [("presence", "\(curPresence)"), ("hasTimer", "\(hasTimer)")])
             }

@@ -15,6 +15,8 @@ protocol BLEScannerHost: AnyObject {
     func scannerDidPowerOn(_ scanner: BLEScanner)
     /// 蓝牙关闭（宿主取消全部计时器、清在场态并按需派发电源告警）
     func scannerDidPowerOff(_ scanner: BLEScanner)
+    /// 自动重绑候选通过 GATT 型号验证（Watch*）：宿主决定是否切换绑定
+    func scanner(_ scanner: BLEScanner, didVerifyWatchModelFor deviceId: UUID, name: String)
     /// 轮询自适应上下文：卡尔曼估计 + 是否处于接近窗口（宿主在共享锁内计算）
     func scannerPollingContext(_ scanner: BLEScanner) -> BLEScanner.PollingContext
     /// 设备发现超时（s）：由宿主提供（对外仍由 FUn.signalTimeout 控制）
@@ -43,6 +45,9 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     var devices: [UUID: Device] = [:]
     /// 是否处于扫描模式：主线程写（startScanning/stopScanning）/ bleQueue 读（didDiscover 等），统一走 lock
     var scanMode = false
+    /// 自动重绑窗口：配对疑似失效且用户在场时开启；期间放行非绑定设备并连接读取 GATT 型号验证
+    /// （主线程写 / bleQueue 读，统一走 lock）
+    var autoRebindActive = false
     var monitoredUUID: UUID?
     var monitoredUUIDs: Set<UUID> = []
     var monitoredPeripheral: CBPeripheral?
@@ -99,6 +104,22 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         !scanMode && monitoredUUID != nil && !isInList
     }
 
+    /// GATT 型号是否为 Apple Watch（如 "Watch6,7"）。型号是手表专属指纹，
+    /// 与不区分设备的 Apple Nearby Info 字节不同，可作为自动重绑的可靠验证依据。
+    static func isWatchModel(_ model: String?) -> Bool {
+        guard let model, !model.isEmpty else { return false }
+        return model.hasPrefix("Watch")
+    }
+
+    /// 自动重绑候选判定：窗口开启、型号验证为手表、且不是当前绑定设备。
+    static func shouldAcceptAutoRebindCandidate(monitoredUUID: UUID?, candidateId: UUID,
+                                                model: String?, autoRebindActive: Bool) -> Bool {
+        autoRebindActive && monitoredUUID != candidateId && isWatchModel(model)
+    }
+
+    /// 自动重绑候选的最低信号门限（dBm）：只连接近场设备，避免把远处陌生手表误当本机手表
+    static let autoRebindRSSIFloor = -75
+
     // MARK: - 扫描 / 监控生命周期
 
     /// 当前扫描是否需要 AllowDuplicates（调用方必须持锁）。
@@ -137,6 +158,20 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     func startScanning() {
         lock.withLock { scanMode = true }
         scanForPeripherals()
+    }
+
+    /// 开启自动重绑窗口（配对疑似失效且用户在场时由宿主调用，幂等）
+    func armAutoRebind() {
+        lock.withLock { autoRebindActive = true }
+        scanForPeripherals()
+    }
+
+    func disarmAutoRebind() {
+        lock.withLock { autoRebindActive = false }
+    }
+
+    var isAutoRebindActive: Bool {
+        lock.withLock { autoRebindActive }
     }
 
     /// UI（设备发现列表）停止扫描时，是否应同时停止底层 CBCentralManager。
@@ -271,8 +306,10 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
 
         // 监控上下文与 scanMode 一次锁内快照（修复 monitoredUUIDs 锁外 contains 与
         // scanMode 锁外读的竞态）
-        let monitorInfo: (monitoredUUID: UUID?, isInList: Bool, uuidCount: Int, scanMode: Bool) = lock.withLock {
-            (monitoredUUID, monitoredUUIDs.contains(peripheral.identifier), monitoredUUIDs.count, scanMode)
+        let monitorInfo: (monitoredUUID: UUID?, isInList: Bool, uuidCount: Int,
+                          scanMode: Bool, autoRebind: Bool) = lock.withLock {
+            (monitoredUUID, monitoredUUIDs.contains(peripheral.identifier), monitoredUUIDs.count,
+             scanMode, autoRebindActive)
         }
         throttledBleLog("didDiscover", interval: 1.0, "didDiscover", [
             ("name", peripheral.name ?? "unknown"),
@@ -286,14 +323,20 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         // 监控设备分支：上报宿主并确保连接（见 BLEPeripheralHandler）
         handler.handleMonitoredAdvertisement(peripheral, rssi: rssi)
 
-        // 优化 1：监控模式下，非目标设备直接丢弃；扫描模式（更换设备）必须放行
+        // 优化 1：监控模式下，非目标设备直接丢弃；扫描（更换设备）/自动重绑模式必须放行
         if Self.shouldDropDiscovery(monitoredUUID: monitorInfo.monitoredUUID,
                                     isInList: monitorInfo.isInList,
-                                    scanMode: monitorInfo.scanMode) {
+                                    scanMode: monitorInfo.scanMode || monitorInfo.autoRebind) {
             return
         }
 
-        if (monitorInfo.scanMode) {
+        if (monitorInfo.scanMode || monitorInfo.autoRebind) {
+            // 自动重绑候选过滤：仅近场 Apple 广播才值得建立连接读取 GATT 型号
+            if monitorInfo.autoRebind && !monitorInfo.scanMode {
+                let bytes = [UInt8](advertisementData["kCBAdvDataManufacturerData"] as? Data ?? Data())
+                guard rssi >= Self.autoRebindRSSIFloor,
+                      bytes.count >= 2, bytes[0] == 0x4C, bytes[1] == 0x00 else { return }
+            }
             if let uuids = advertisementData["kCBAdvDataServiceUUIDs"] as? [CBUUID] {
                 for uuid in uuids {
                     if uuid == BLEUUIDs.exposureNotification {

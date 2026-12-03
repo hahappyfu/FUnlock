@@ -116,6 +116,8 @@ extension FUn {
         // 预唤醒观测（阶段 1）：监测广播采样断流缺口，帮助定位休眠期扫描停顿成因
         let lastReceive: Date = lock.withLock {
             lastRealSampleTime = now
+            // 真实采样说明配对仍有效：关闭自动重绑窗口
+            scanner.autoRebindActive = false
             return lastReceiveTime
         }
         let gap = now.timeIntervalSince(lastReceive)

@@ -111,7 +111,7 @@ class FUnlockTests: XCTestCase {
 
     // MARK: - SignalPipeline: Two-Stage Adaptive Decay
 
-    func testDecay_fastWhenSlopeLarge() {
+    func testFreshSampleNoStaticDecayPenalty() {
         var pipeline = SignalPipeline()
         let now = Date()
         // 快速衰减的 RSSI（|slope| > 2），需手动维护时间窗口
@@ -121,11 +121,12 @@ class FUnlockTests: XCTestCase {
             pipeline.latestRSSIs.append(Double(-60 - i * 4))
             pipeline.rssiTimestamps.append(t)
         }
-        // 最后一个历史样本在 now+1.35s，最终调用在 now+2.5s → elapsed ≈ 1.15s，产生衰减惩罚
+        // 最后一个历史样本在 now+1.35s，最终调用在 now+2.5s → elapsed ≈ 1.15s
         let finalTime = now.addingTimeInterval(2.5)
         let decision = pipeline.process(rssi: -90, source: .connected, now: finalTime)
-        // 有效 RSSI 应低于 kalmanEstimate（有衰减惩罚）
-        XCTAssertLessThan(decision.effectiveRSSI, decision.kalmanEstimate, "Fast decay should penalize")
+        // S4 已移除采样内静态扣分：新鲜样本的 effectiveRSSI 必须等于 Kalman 估计
+        XCTAssertEqual(decision.effectiveRSSI, decision.kalmanEstimate, accuracy: 0.001,
+                       "正常到达的采样不得再被静态扣分")
     }
 
     func testDecay_floorClamp() {
@@ -530,5 +531,53 @@ final class SignalPipelineInterruptionTests: XCTestCase {
         p.rssiTimestamps.append(tNext)
         let d = p.process(rssi: -66, source: .connected, now: tNext)
         XCTAssertFalse(d.isAnomalous, "平坦窗口下 1dBm 量化跳变不得被误标为异常")
+    }
+}
+
+// MARK: - 分层锁屏与断连确认的 Coordinator 集成测试
+
+final class LockPolicyCoordinatorTests: XCTestCase {
+
+    func testPlateauShallowFadeUsesLongTimeoutThenDeepensToFastTimeout() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -75
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        fun.pipeline.smoothedSlope = 0
+
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertTrue(fun.scheduler.isScheduled(.lockConfirm), "浅衰落应启动锁确认")
+        XCTAssertEqual(fun.lockTimerDuration, 20, accuracy: 0.001, "横盘浅衰落应使用 20s 确认窗")
+
+        fun.applyLockTimer(rssi: -90, effectiveRSSI: -90)
+        XCTAssertEqual(fun.lockTimerDuration, 4, accuracy: 0.001, "信号加深到深衰落应缩短到 4s")
+        fun.scheduler.cancel(.lockConfirm)
+    }
+
+    func testRecentInputBlocksShallowFadeLock() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -75
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 10 })
+
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertFalse(fun.scheduler.isScheduled(.lockConfirm), "15s 内输入活跃应拦截浅衰落锁屏")
+    }
+
+    func testWeakDisconnectStartsWithFiveSecondTimer() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -75
+        fun.presence = true
+        fun.effectiveRSSI = -70
+        fun.scannerDidDisconnectMonitored(fun.scanner)
+        XCTAssertEqual(fun.lockTimerDuration, 5, accuracy: 0.001,
+                       "弱信号断连应使用 5s 快锁确认")
+        fun.scheduler.cancel(.lockConfirm)
     }
 }

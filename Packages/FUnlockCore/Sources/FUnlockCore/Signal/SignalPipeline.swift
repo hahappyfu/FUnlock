@@ -71,11 +71,7 @@ public struct SignalPipeline: Equatable, Sendable {
     private let betaSlope: Double = 0.1
 
     // 衰减参数
-    private let decayRate: Double = 0.5
     private let effectiveRSSIFloor: Double = -100.0
-    private let slopeFactor: Double = 0.3
-    private let inactivityFactor: Double = 0.05
-    private let slopeSwitchThreshold: Double = 2.0
 
     // IQR 参数
     private let iqrMultiplier: Double = 2.0
@@ -138,27 +134,11 @@ public struct SignalPipeline: Equatable, Sendable {
             : 1.0
         let estimate = computeKalman(rssi: rssi, slope: slope, isAnomalous: isAnomalous, dt: dt)
 
-        // S4: 自适应衰减
-        // 用倒数第二个时间戳计算 elapsed（当前点已追加，last 即 now，elapsed 会是 0）
-        let sampleTime: Date = {
-            if rssiTimestamps.count >= 2 {
-                return rssiTimestamps[rssiTimestamps.count - 2]
-            }
-            return now
-        }()
-        let effectiveBaseline = max(sampleTime, decayBaseline)
-        let elapsed = now.timeIntervalSince(effectiveBaseline)
-        // 衰减计算对 elapsed 封顶 2s：惩罚与采样间隔解耦（8s 档不再比 0.5s 档静态多扣 ~2.6dB）
-        let decayElapsed = min(elapsed, 2.0)
-        let adaptiveRate: Double
-        if slope < -slopeSwitchThreshold {
-            // 仅快速离场方向放大惩罚；走近/平稳一律走缓速档
-            adaptiveRate = decayRate * (1 + slopeFactor * abs(slope))
-        } else {
-            adaptiveRate = decayRate / (1 + inactivityFactor * max(decayElapsed, 0))
-        }
-        let penalty = adaptiveRate * decayElapsed
-        let effective = max(estimate - penalty, effectiveRSSIFloor)
+        // S4: 采样到达即视为新鲜样本，不做采样间隔内的静态扣分。
+        // 旧实现按「距上一样本的时间」无条件扣 0.5–1.0 dB，正常 2s 采样也会产生常驻负偏置：
+        // 16:22:19 日志 kalman=-64.6 被扣到 effective=-65.5，提前跨过锁定阈值。
+        // 时间衰减统一由 FUn.decayedEffectiveRSSI 在无新样本/心跳路径承担。
+        let effective = max(estimate, effectiveRSSIFloor)
 
         return SignalDecision(
             kalmanEstimate: estimate,
