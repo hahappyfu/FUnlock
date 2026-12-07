@@ -102,23 +102,39 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         scanner.host?.scheduler.scheduleAfter(.peripheralConnectTimeout, interval: 60.0)
     }
 
-    private func recordConnectFailureAndMaybeDowngrade(_ scanner: BLEScanner) -> Bool {
-        let shouldFallback: Bool = lock.withLock {
-            let now = Date()
-            // handleConnectionTimeout 与 didFailToConnect 可能针对同一次尝试各回调一次。
-            guard now.timeIntervalSince(lastConnectFailureAt) >= 2.0 else { return false }
-            lastConnectFailureAt = now
+    /// 当前运行时的广播降级状态（仅供测试/诊断读取）。
+    var isPassiveFallbackActive: Bool {
+        lock.withLock { passiveFallbackActive }
+    }
+
+    /// 连接失败计数入口（internal，供回调与单测共用）：每次调用计一次失败，
+    /// 达到阈值后置本次运行的广播降级。不写持久化 transport。
+    @discardableResult
+    func recordConnectFailure() -> Bool {
+        lock.withLock {
             consecutiveConnectFailures += 1
             guard Self.shouldDowngradeAfterConnectFailures(consecutiveConnectFailures) else { return false }
+            let wasActive = passiveFallbackActive
             passiveFallbackActive = true
+            if !wasActive {
+                AppLog.info(.ble, "bindingRuntimePassiveFallback", [
+                    ("count", "\(consecutiveConnectFailures)")
+                ])
+            }
             return true
         }
-        if shouldFallback {
-            AppLog.info(.ble, "bindingRuntimePassiveFallback", [
-                ("count", "\(lock.withLock { consecutiveConnectFailures })")
-            ])
+    }
+
+    private func recordConnectFailureAndMaybeDowngrade(_ scanner: BLEScanner) -> Bool {
+        // handleConnectionTimeout 与 didFailToConnect 可能针对同一次尝试各回调一次，2 秒内去重。
+        let shouldCount: Bool = lock.withLock {
+            let now = Date()
+            guard now.timeIntervalSince(lastConnectFailureAt) >= 2.0 else { return false }
+            lastConnectFailureAt = now
+            return true
         }
-        return shouldFallback
+        guard shouldCount else { return false }
+        return recordConnectFailure()
     }
 
     func handleConnectionTimeout() {

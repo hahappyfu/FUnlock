@@ -1068,4 +1068,17 @@ final class DeviceBindingConnectPolicyTests: XCTestCase {
         XCTAssertFalse(BLEPeripheralHandler.shouldDowngradeAfterConnectFailures(1))
         XCTAssertTrue(BLEPeripheralHandler.shouldDowngradeAfterConnectFailures(2))
     }
+
+    @MainActor
+    func testConnectFailuresTriggerRuntimePassiveFallback() {
+        let fun = FUn()
+        let handler = fun.scanner.handler!
+        handler.resetConnectionPolicy()
+
+        handler.recordConnectFailure()
+        XCTAssertFalse(handler.isPassiveFallbackActive, "一次失败不应降级")
+
+        handler.recordConnectFailure()
+        XCTAssertTrue(handler.isPassiveFallbackActive, "连续两次失败应降级为广播采样")
+    }
 }
