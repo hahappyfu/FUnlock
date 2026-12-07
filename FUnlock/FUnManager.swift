@@ -573,14 +573,24 @@ final class FUnManager {
     }
 
     func selectDevice(_ device: DeviceSnapshot) {
-        persistDeviceSelection(uuid: device.uuid, name: device.name)
+        let isWatch = device.isLikelyWatch
+        let binding = DeviceBinding(
+            advertisementUUID: device.uuid,
+            connectionUUID: isWatch ? nil : device.uuid,
+            displayName: device.name,
+            model: device.model,
+            manufacturer: device.manufacture,
+            transport: isWatch ? .advertisementOnly : .activePreferred
+        )
+        persistDeviceSelection(binding)
     }
 
-    private func persistDeviceSelection(uuid: UUID, name: String) {
-        fun.startMonitor(uuid: uuid)
-        monitoredDeviceName = name
-        prefs.set(uuid.uuidString, forKey: "device")
-        prefs.set(name, forKey: "deviceName")
+    private func persistDeviceSelection(_ binding: DeviceBinding) {
+        fun.startMonitor(uuid: binding.advertisementUUID)
+        monitoredDeviceName = binding.displayName
+        prefs.set(binding.advertisementUUID.uuidString, forKey: "device")
+        prefs.set(binding.displayName, forKey: "deviceName")
+        ConfigStore.shared.saveDeviceBinding(binding)
     }
 
     func unbindDevice() {

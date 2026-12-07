@@ -1032,3 +1032,31 @@ final class ProfileAutoSwitcherTests: XCTestCase {
         XCTAssertEqual(ProfileManager.shared.activeProfileID, "default")
     }
 }
+
+// MARK: - 设备绑定选择策略
+
+final class DeviceBindingSelectionTests: XCTestCase {
+    func testLikelyWatchDetection() {
+        XCTAssertTrue(DeviceSnapshot(uuid: UUID(), name: "Apple Watch", rssi: -40).isLikelyWatch)
+        XCTAssertTrue(DeviceSnapshot(uuid: UUID(), name: "傅苹果的 Apple Watch", rssi: -40).isLikelyWatch)
+        XCTAssertFalse(DeviceSnapshot(uuid: UUID(), name: "iPhone", rssi: -40).isLikelyWatch)
+    }
+
+    @MainActor
+    func testSelectAppleWatchPersistsAdvertisementOnlyBinding() {
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        let id = UUID()
+        let device = DeviceSnapshot(uuid: id, name: "Apple Watch", rssi: -40)
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+
+        manager.selectDevice(device)
+
+        let binding = ConfigStore.shared.deviceBinding
+        XCTAssertEqual(binding?.advertisementUUID, id)
+        XCTAssertEqual(binding?.transport, .advertisementOnly)
+        XCTAssertNil(binding?.connectionUUID)
+        XCTAssertEqual(manager.monitoredDeviceName, "Apple Watch")
+    }
+}

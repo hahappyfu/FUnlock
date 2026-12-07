@@ -22,4 +22,10 @@ public struct DeviceSnapshot: Sendable, Identifiable, Hashable, Equatable {
         self.macAddr = macAddr
         self.isMonitored = isMonitored
     }
+
+    /// 是否像 Apple Watch：广播名含 watch，或 GATT 型号以 Watch 开头。
+    public var isLikelyWatch: Bool {
+        name.localizedCaseInsensitiveContains("watch")
+            || (model?.localizedCaseInsensitiveContains("watch") == true)
+    }
 }
