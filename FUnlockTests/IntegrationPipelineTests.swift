@@ -502,3 +502,20 @@ final class ScanSeparationTests: XCTestCase {
         XCTAssertTrue(fun.scanner.shouldStopCentralScanOnStopDiscovery())
     }
 }
+
+@MainActor
+final class AdvertisementOnlyBindingIntegrationTests: XCTestCase {
+    func testAdvertisementOnlySamplesWithoutConnecting() {
+        let fun = FUn()
+        let id = UUID()
+        let binding = DeviceBinding(advertisementUUID: id, displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        fun.startMonitor(binding: binding)
+        fun.updateMonitoredPeripheral(-42)
+        XCTAssertGreaterThan(fun.signalSnapshot().effectiveRSSI, -55)
+        XCTAssertNotNil(fun.lastRealSampleTime)
+        XCTAssertNil(fun.scanner.monitoredPeripheral)
+    }
+}
