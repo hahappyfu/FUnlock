@@ -28,4 +28,10 @@ public struct DeviceSnapshot: Sendable, Identifiable, Hashable, Equatable {
         name.localizedCaseInsensitiveContains("watch")
             || (model?.localizedCaseInsensitiveContains("watch") == true)
     }
+
+    /// Apple Watch 只有带名称的广播行（model == nil）才能作为绑定候选；
+    /// GATT 连接后派生出的型号行使用会轮换的随机身份，不能固化为 advertisementUUID。
+    public var isBindableAdvertisementCandidate: Bool {
+        !isLikelyWatch || model == nil
+    }
 }

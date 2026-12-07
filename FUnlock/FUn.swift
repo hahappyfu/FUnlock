@@ -50,11 +50,13 @@ protocol FUnDelegate: AnyObject {
     func bluetoothPowerRecovered()
     func onDeviceApproached()
     func devicePairingMayHaveExpired()
+    func deviceAdvertisementStale()
 }
 
 extension FUnDelegate {
     func bluetoothPowerRecovered() {}
     func devicePairingMayHaveExpired() {}
+    func deviceAdvertisementStale() {}
 }
 
 /// BLE 中央管理器（协调 Facade）。
@@ -164,6 +166,8 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     /// 真实 BLE 采样时间戳与监控起始时间（不受 lockOnIdle 键鼠活跃复位影响），
     /// 用于检测绑定设备长期完全无信号（如 macOS 解除配对导致随机地址轮换、旧 UUID 失效）
     var lastRealSampleTime: Date?
+    /// advertisementOnly 长期无样本提示只派发一次；真实样本到达后复位。
+    var advertisementStaleNotified = false
     var monitorStartedAt: Date = Date()
     /// 近场断连标记：断连前信号高于锁定阈值（链路闪断/身份轮换）时置位。
     /// 置位期间冻结有效信号衰减，避免合成衰减把在场的强信号"算"到锁定阈值以下；
@@ -245,6 +249,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             let now = Date()
             lastReceiveTime = now
             lastRealSampleTime = nil
+            advertisementStaleNotified = false
             monitorStartedAt = now
             effectiveRSSI = -60.0
             displayRSSI = -60.0
@@ -274,6 +279,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
 
         scanner.handler.resetConnectionPolicy()
         resetSignalTimer()
+        resetSignalStaleTimer()
         if binding.transport == .activePreferred {
             schedulePairingCheck()
         }

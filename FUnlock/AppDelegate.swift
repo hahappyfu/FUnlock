@@ -221,10 +221,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @MainActor func updateRSSI(rssi: Int?, active: Bool) {
         manager.onRSSIUpdated(rssi: rssi, active: active)
-        if rssi != nil && hasNotifiedPairingExpired {
-            hasNotifiedPairingExpired = false
+        if rssi != nil {
+            if hasNotifiedPairingExpired {
+                hasNotifiedPairingExpired = false
+                UNUserNotificationCenter.current()
+                    .removeDeliveredNotifications(withIdentifiers: [Self.pairingExpiredNotificationID])
+            }
             UNUserNotificationCenter.current()
-                .removeDeliveredNotifications(withIdentifiers: [Self.pairingExpiredNotificationID])
+                .removeDeliveredNotifications(withIdentifiers: [Self.advertisementStaleNotificationID])
         }
         // 连接态以「近期是否收到信号」为准，避免离开后菜单栏长期滞留 Connected
         let alive = rssi != nil && fun.isDeviceSignalAlive()
@@ -326,6 +330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     static let pairingExpiredNotificationID = "funlock-pairing-expired"
+    static let advertisementStaleNotificationID = "funlock-advertisement-stale"
     private var hasNotifiedPairingExpired = false
 
     /// 判断是否应当提示用户「设备长期无信号 / 系统蓝牙配对可能已失效」：
@@ -366,6 +371,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         content.body = String(format: t("pairing_expired_warn"), deviceName)
         let req = UNNotificationRequest(
             identifier: Self.pairingExpiredNotificationID,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    @MainActor func deviceAdvertisementStale() {
+        guard manager?.state.system != .sleeping else { return }
+        AppLog.info(.ble, "advertisementStaleWarn")
+        let content = UNMutableNotificationContent()
+        content.title = "FUnlock"
+        content.body = "Apple Watch 暂时无信号；如果手表就在旁边，请在 FUnlock 中重新选择设备。"
+        content.sound = .default
+        let req = UNNotificationRequest(
+            identifier: Self.advertisementStaleNotificationID,
             content: content,
             trigger: nil
         )

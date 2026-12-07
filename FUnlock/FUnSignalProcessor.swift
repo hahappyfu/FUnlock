@@ -171,6 +171,7 @@ extension FUn {
         // 预唤醒观测（阶段 1）：监测广播采样断流缺口，帮助定位休眠期扫描停顿成因
         let lastReceive: Date = lock.withLock {
             lastRealSampleTime = now
+            advertisementStaleNotified = false
             // 真实采样说明链路已恢复：清除近场断连衰减冻结
             nearFieldLinkLoss = false
             return lastReceiveTime

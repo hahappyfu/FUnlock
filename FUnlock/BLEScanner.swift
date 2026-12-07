@@ -307,6 +307,12 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         if Self.shouldDropDiscovery(monitoredUUID: monitorInfo.monitoredUUID,
                                     isInList: monitorInfo.isInList,
                                     scanMode: monitorInfo.scanMode) {
+            if let name = peripheral.name, name.localizedCaseInsensitiveContains("watch") {
+                throttledBleLog("bindingIdentityMismatch", interval: 30.0, "bindingIdentityMismatch", [
+                    ("name", name),
+                    ("rssi", "\(rssi)")
+                ])
+            }
             return
         }
 

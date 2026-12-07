@@ -192,18 +192,31 @@ extension FUn {
         bleQueue.async { [weak self] in
             guard let self else { return }
             let now = Date()
-            let shouldClearUI: Bool = self.lock.withLock {
-                guard self.scanner.monitoredUUID != nil else { return false }
+            let (shouldClearUI, shouldNotifyAdvertisementStale) = self.lock.withLock {
+                guard self.scanner.monitoredUUID != nil else { return (false, false) }
                 let staleThreshold = Self.signalStaleInterval(forPollInterval: self.scanner.handler.activePollInterval)
-                guard let lastReal = self.lastRealSampleTime else { return true }
-                // 若排队期间刚收到新真实采样，放弃清空 UI
-                return now.timeIntervalSince(lastReal) >= staleThreshold
+                let lastReal = self.lastRealSampleTime ?? self.monitorStartedAt
+                let isStale = now.timeIntervalSince(lastReal) >= staleThreshold
+                let shouldNotify = isStale
+                    && self.scanner.monitoredBinding?.transport == .advertisementOnly
+                    && !self.advertisementStaleNotified
+                    && now.timeIntervalSince(lastReal) >= Self.pairingExpiredThreshold
+                if shouldNotify {
+                    self.advertisementStaleNotified = true
+                }
+                return (isStale, shouldNotify)
             }
             guard shouldClearUI else { return }
             self.resetDisplayRSSIDispatchThrottler()
             AppLog.debug(.ble, "signalStale", [("reason", "noRealSample")])
+            if shouldNotifyAdvertisementStale {
+                AppLog.info(.ble, "bindingAdvertisementStale", [("threshold", "\(Int(Self.pairingExpiredThreshold))")])
+            }
             Task { @MainActor [weak self] in
                 self?.delegate?.updateRSSI(rssi: nil, active: false)
+                if shouldNotifyAdvertisementStale {
+                    self?.delegate?.deviceAdvertisementStale()
+                }
             }
         }
     }

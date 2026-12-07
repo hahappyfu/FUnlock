@@ -1082,3 +1082,128 @@ final class DeviceBindingConnectPolicyTests: XCTestCase {
         XCTAssertTrue(handler.isPassiveFallbackActive, "连续两次失败应降级为广播采样")
     }
 }
+
+// MARK: - 设备绑定候选与切换 UI
+
+final class DeviceBindingCandidateTests: XCTestCase {
+    func testGATTDerivedWatchIsNotBindableAdvertisementCandidate() {
+        let gattWatch = DeviceSnapshot(
+            uuid: UUID(), name: "Apple Watch Series 7", rssi: -40, model: "Watch6,7")
+        XCTAssertFalse(gattWatch.isBindableAdvertisementCandidate)
+        XCTAssertTrue(DeviceSnapshot(
+            uuid: UUID(), name: "Apple Watch", rssi: -40).isBindableAdvertisementCandidate)
+        XCTAssertTrue(DeviceSnapshot(
+            uuid: UUID(), name: "iPhone", rssi: -40, model: "iPhone16,1").isBindableAdvertisementCandidate)
+    }
+
+    @MainActor
+    func testSelectGATTWatchDoesNotPersistBinding() {
+        let manager = FUnManager(fun: FUn())
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        ConfigStore.shared.clearDeviceBinding()
+
+        manager.selectDevice(DeviceSnapshot(
+            uuid: UUID(), name: "Apple Watch Series 7", rssi: -40, model: "Watch6,7"))
+
+        XCTAssertNil(ConfigStore.shared.deviceBinding)
+    }
+
+    @MainActor
+    func testSelectDeviceClearsOldRSSIAndSchedulesStaleDeadline() {
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        manager.rssi = -40
+        manager.connected = true
+
+        manager.selectDevice(DeviceSnapshot(uuid: UUID(), name: "Apple Watch", rssi: -40))
+
+        XCTAssertNil(manager.rssi)
+        XCTAssertFalse(manager.connected)
+        XCTAssertTrue(fun.scheduler.isScheduled(.signalStale))
+    }
+}
+
+// MARK: - 连接失败过滤
+
+final class DeviceBindingFailureFilterTests: XCTestCase {
+    func testMonitoredPeripheralIDMatchesOnlyCurrentBinding() {
+        let monitored = UUID()
+        let connection = UUID()
+        let other = UUID()
+        XCTAssertTrue(BLEPeripheralHandler.isMonitoredPeripheralID(
+            monitored, monitoredUUID: monitored, connectionUUID: connection, monitoredPeripheralID: nil))
+        XCTAssertTrue(BLEPeripheralHandler.isMonitoredPeripheralID(
+            connection, monitoredUUID: monitored, connectionUUID: connection, monitoredPeripheralID: nil))
+        XCTAssertFalse(BLEPeripheralHandler.isMonitoredPeripheralID(
+            other, monitoredUUID: monitored, connectionUUID: connection, monitoredPeripheralID: nil))
+    }
+
+    @MainActor
+    func testUnrelatedScanFailureDoesNotDowngradeCurrentBinding() {
+        let fun = FUn()
+        let handler = fun.scanner.handler!
+        let monitored = UUID()
+        fun.lock.withLock {
+            fun.scanner.monitoredUUID = monitored
+            fun.scanner.monitoredBinding = DeviceBinding(
+                advertisementUUID: monitored, displayName: "Apple Watch", transport: .advertisementOnly)
+        }
+        handler.resetConnectionPolicy()
+
+        handler.recordConnectFailureIfMonitored(UUID())
+        XCTAssertFalse(handler.isPassiveFallbackActive)
+    }
+}
+
+// MARK: - 广播身份变化提示
+
+@MainActor
+final class DeviceAdvertisementStaleTests: XCTestCase {
+    private final class DelegateSpy: FUnDelegate {
+        var staleCount = 0
+        var onStale: (() -> Void)?
+        func newDevice(device: DeviceSnapshot) {}
+        func updateDevice(device: DeviceSnapshot) {}
+        func removeDevice(device: DeviceSnapshot) {}
+        func updateRSSI(rssi: Int?, active: Bool) {}
+        func updatePresence(presence: Bool, reason: String) {}
+        func bluetoothPowerWarn() {}
+        func onDeviceApproached() {}
+        func deviceAdvertisementStale() {
+            staleCount += 1
+            onStale?()
+        }
+    }
+
+    func testAdvertisementOnlyStaleNotifiesOnceAndResetsOnSample() {
+        let fun = FUn()
+        fun.startMonitor(binding: DeviceBinding(
+            advertisementUUID: UUID(), displayName: "Apple Watch", transport: .advertisementOnly))
+        let spy = DelegateSpy()
+        fun.delegate = spy
+        fun.lock.withLock { fun.lastRealSampleTime = Date().addingTimeInterval(-200) }
+
+        let first = expectation(description: "stale notification")
+        spy.onStale = { first.fulfill() }
+        fun.handleSignalStaleTick()
+        wait(for: [first], timeout: 2.0)
+        XCTAssertEqual(spy.staleCount, 1)
+
+        fun.handleSignalStaleTick()
+        let settle = expectation(description: "second stale dispatch settles")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { settle.fulfill() }
+        wait(for: [settle], timeout: 1.0)
+        XCTAssertEqual(spy.staleCount, 1, "同一段失联只提示一次")
+
+        fun.updateMonitoredPeripheral(-40)
+        fun.lock.withLock { fun.lastRealSampleTime = Date().addingTimeInterval(-200) }
+        let second = expectation(description: "stale notification after recovery")
+        spy.onStale = { second.fulfill() }
+        fun.handleSignalStaleTick()
+        wait(for: [second], timeout: 2.0)
+        XCTAssertEqual(spy.staleCount, 2, "真实样本后再次失联可再次提示")
+    }
+}

@@ -573,6 +573,13 @@ final class FUnManager {
     }
 
     func selectDevice(_ device: DeviceSnapshot) {
+        guard device.isBindableAdvertisementCandidate else {
+            AppLog.info(.ble, "bindingCandidateRejected", [
+                ("name", device.name),
+                ("model", device.model),
+            ])
+            return
+        }
         let isWatch = device.isLikelyWatch
         let binding = DeviceBinding(
             advertisementUUID: device.uuid,
@@ -589,6 +596,8 @@ final class FUnManager {
         ConfigStore.shared.saveDeviceBinding(binding)
         fun.startMonitor(binding: binding)
         monitoredDeviceName = binding.displayName
+        onRSSIUpdated(rssi: nil, active: false)
+        updateConnected(false)
         // 新 binding 已接管身份；旧 UUID 键不保留，避免旧版本/迁移路径误用。
         prefs.removeObject(forKey: "device")
         prefs.removeObject(forKey: "deviceName")
@@ -597,6 +606,8 @@ final class FUnManager {
     func restoreSavedBinding(_ binding: DeviceBinding) {
         monitoredDeviceName = binding.displayName
         fun.startMonitor(binding: binding)
+        onRSSIUpdated(rssi: nil, active: false)
+        updateConnected(false)
     }
 
     static func legacyBindingNeedsUserSelection(deviceBinding: DeviceBinding?, legacyDevice: String?) -> Bool {
