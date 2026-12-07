@@ -278,7 +278,7 @@ final class FUnManager {
             preferNativeWatchUnlock: ConfigStore.shared.bool(forKey: "preferNativeWatchUnlock", default: true),
             pauseOnWiFi: prefs.bool(forKey: "pauseOnWiFi"),
             pauseOnWiFiSSID: prefs.string(forKey: "pauseOnWiFiSSID") ?? "",
-            passiveMode: prefs.bool(forKey: "passiveMode"),
+            passiveMode: fun.isAdvertisementOnly,
             isKnownIPhone: isKnownIPhoneDevice(monitoredDeviceName)
         )
     }
