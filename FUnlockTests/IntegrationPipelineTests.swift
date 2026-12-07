@@ -441,6 +441,15 @@ final class DeviceBindingScannerTests: XCTestCase {
         XCTAssertEqual(fun.scanner.monitoredBinding, binding)
         XCTAssertNil(fun.scanner.monitoredPeripheral)
     }
+
+    @MainActor
+    func testAdvertisementOnlyBindingDoesNotSchedulePairingCheck() {
+        let fun = FUn()
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        fun.startMonitor(binding: binding)
+        XCTAssertFalse(fun.scheduler.isScheduled(.pairingCheck))
+    }
 }
 
 @MainActor

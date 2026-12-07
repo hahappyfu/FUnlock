@@ -273,7 +273,9 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         scheduler.cancel(.heartbeat)
 
         resetSignalTimer()
-        schedulePairingCheck()
+        if binding.transport == .activePreferred {
+            schedulePairingCheck()
+        }
         cancelHeartbeat()
 
         // BLE 操作在锁外（CBCentralManager 在 bleQueue 执行）
