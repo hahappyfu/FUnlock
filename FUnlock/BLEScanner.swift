@@ -98,6 +98,13 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         return raw
     }
 
+    /// 广播名是否可用于标记稳定广播来源：任一非空名称即可（peripheral/local/LE DB）。
+    static func shouldMarkAdvertisedWithName(peripheralName: String?, localName: String?, leName: String?) -> Bool {
+        [peripheralName, localName, leName].contains {
+            !($0?.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        }
+    }
+
     /// 是否应丢弃本次设备发现：仅在「非扫描模式 + 已绑定 + 非目标」时过滤。
     /// 扫描模式（用户点「更换设备」）必须放行其他设备，否则永远搜不到候选。
     static func shouldDropDiscovery(monitoredUUID: UUID?, isInList: Bool, scanMode: Bool) -> Bool {
@@ -331,8 +338,21 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
             // Device 字段的创建/更新/比较统一在锁内完成（修复锁外写/锁内读竞态）；
             // 锁外仅执行 CoreBluetooth 调用与快照派发
             let (device, isNew, passedThreshold): (Device, Bool, Bool) = lock.withLock {
+                let advertisedLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
                 if let existing = devices[peripheral.identifier] {
                     existing.rssi = rssi
+                    if !existing.wasAdvertisedWithName,
+                       Self.shouldMarkAdvertisedWithName(
+                           peripheralName: peripheral.name,
+                           localName: advertisedLocalName,
+                           leName: leInfo?.name
+                       ) {
+                        existing.wasAdvertisedWithName = true
+                    }
+                    if existing.blName == nil, let leName = leInfo?.name,
+                       !leName.trimmingCharacters(in: .whitespaces).isEmpty {
+                        existing.blName = leName
+                    }
                     return (existing, false, false)
                 }
                 let d = Device(uuid: peripheral.identifier)
@@ -340,10 +360,11 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                     d.peripheral = peripheral
                     d.rssi = rssi
                     d.advData = advertisementData["kCBAdvDataManufacturerData"] as? Data
-                    let advertisedName = peripheral.name
-                        ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-                    d.wasAdvertisedWithName = !(advertisedName?
-                        .trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+                    d.wasAdvertisedWithName = Self.shouldMarkAdvertisedWithName(
+                        peripheralName: peripheral.name,
+                        localName: advertisedLocalName,
+                        leName: leInfo?.name
+                    )
                     if let info = leInfo {
                         d.blName = info.name
                         d.macAddr = info.macAddr

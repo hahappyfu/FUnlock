@@ -1103,6 +1103,15 @@ final class DeviceBindingCandidateTests: XCTestCase {
         XCTAssertTrue(device.toSnapshot(isMonitored: false).isBindableAdvertisementCandidate)
     }
 
+    func testAdvertisedNameMarkerCanBeFilledAfterUnknownFirstSighting() {
+        XCTAssertFalse(BLEScanner.shouldMarkAdvertisedWithName(
+            peripheralName: nil, localName: nil, leName: nil))
+        XCTAssertTrue(BLEScanner.shouldMarkAdvertisedWithName(
+            peripheralName: "Apple Watch", localName: nil, leName: nil))
+        XCTAssertTrue(BLEScanner.shouldMarkAdvertisedWithName(
+            peripheralName: nil, localName: nil, leName: "Apple Watch"))
+    }
+
     @MainActor
     func testSelectGATTWatchDoesNotPersistBinding() {
         let manager = FUnManager(fun: FUn())
