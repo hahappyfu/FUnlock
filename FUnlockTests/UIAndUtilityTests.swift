@@ -1060,3 +1060,12 @@ final class DeviceBindingSelectionTests: XCTestCase {
         XCTAssertEqual(manager.monitoredDeviceName, "Apple Watch")
     }
 }
+
+// MARK: - 设备绑定连接策略
+
+final class DeviceBindingConnectPolicyTests: XCTestCase {
+    func testDowngradeThreshold() {
+        XCTAssertFalse(BLEPeripheralHandler.shouldDowngradeAfterConnectFailures(1))
+        XCTAssertTrue(BLEPeripheralHandler.shouldDowngradeAfterConnectFailures(2))
+    }
+}

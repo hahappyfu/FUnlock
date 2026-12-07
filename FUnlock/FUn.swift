@@ -272,6 +272,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
 
+        scanner.handler.resetConnectionPolicy()
         resetSignalTimer()
         if binding.transport == .activePreferred {
             schedulePairingCheck()
