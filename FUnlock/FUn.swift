@@ -50,11 +50,13 @@ protocol FUnDelegate: AnyObject {
     func bluetoothPowerRecovered()
     func onDeviceApproached()
     func devicePairingMayHaveExpired()
+    func deviceAdvertisementStale()
 }
 
 extension FUnDelegate {
     func bluetoothPowerRecovered() {}
     func devicePairingMayHaveExpired() {}
+    func deviceAdvertisementStale() {}
 }
 
 /// BLE 中央管理器（协调 Facade）。
@@ -164,6 +166,8 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     /// 真实 BLE 采样时间戳与监控起始时间（不受 lockOnIdle 键鼠活跃复位影响），
     /// 用于检测绑定设备长期完全无信号（如 macOS 解除配对导致随机地址轮换、旧 UUID 失效）
     var lastRealSampleTime: Date?
+    /// advertisementOnly 长期无样本提示只派发一次；真实样本到达后复位。
+    var advertisementStaleNotified = false
     var monitorStartedAt: Date = Date()
     /// 近场断连标记：断连前信号高于锁定阈值（链路闪断/身份轮换）时置位。
     /// 置位期间冻结有效信号衰减，避免合成衰减把在场的强信号"算"到锁定阈值以下；
@@ -206,13 +210,30 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         scanner.setPassiveMode(mode)
     }
 
+    /// 当前绑定是否应使用广播采样：全局被动模式或 Apple Watch 绑定策略。
+    var isAdvertisementOnly: Bool {
+        lock.withLock {
+            scanner.passiveMode || scanner.monitoredBinding?.transport == .advertisementOnly
+        }
+    }
+
     func startMonitor(uuid: UUID) {
+        startMonitor(binding: DeviceBinding(
+            advertisementUUID: uuid,
+            connectionUUID: uuid,
+            displayName: "",
+            transport: .activePreferred
+        ))
+    }
+
+    func startMonitor(binding: DeviceBinding) {
         // 共享状态复位在锁内原子完成；所有调度器截止时间在锁外统一取消（scheduler 自带锁，零重入）
         let oldPeripheral: CBPeripheral? = lock.withLock {
-            let old = scanner.monitoredUUID != uuid ? scanner.monitoredPeripheral : nil
+            let old = scanner.monitoredBinding?.advertisementUUID != binding.advertisementUUID ? scanner.monitoredPeripheral : nil
 
             // 重置所有共享状态
-            scanner.monitoredUUID = uuid
+            scanner.monitoredBinding = binding
+            scanner.monitoredUUID = binding.advertisementUUID
             // 已绑定设备直接进入监控态；scanMode 只属于用户手动「更换设备」的发现流程。
             // 若此处置 true，绑定设备长期无信号时会永久停留在发现模式（连接所有周边设备）。
             scanner.scanMode = false
@@ -228,6 +249,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             let now = Date()
             lastReceiveTime = now
             lastRealSampleTime = nil
+            advertisementStaleNotified = false
             monitorStartedAt = now
             effectiveRSSI = -60.0
             displayRSSI = -60.0
@@ -238,7 +260,11 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             lockTimerDuration = 0
             lockTimerStartedByDisconnect = false
             lockTimerBypassInputWarm = false
-            scanner.monitoredUUIDs = [uuid]
+            var monitored: Set<UUID> = [binding.advertisementUUID]
+            if binding.transport == .activePreferred, let connectionUUID = binding.connectionUUID {
+                monitored.insert(connectionUUID)
+            }
+            scanner.monitoredUUIDs = monitored
             nearFieldLinkLoss = false
             return old
         }
@@ -251,15 +277,27 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
 
+        scanner.handler.resetConnectionPolicy()
         resetSignalTimer()
-        schedulePairingCheck()
+        resetSignalStaleTimer()
+        if binding.transport == .activePreferred {
+            schedulePairingCheck()
+        }
         cancelHeartbeat()
 
         // BLE 操作在锁外（CBCentralManager 在 bleQueue 执行）
         if let p = oldPeripheral {
             centralMgr.cancelPeripheralConnection(p)
         }
-        let known = centralMgr.retrievePeripherals(withIdentifiers: [uuid])
+
+        guard binding.transport == .activePreferred else {
+            // 广播模式只靠 scanForPeripherals 的 advertisement，绝不 retrieve/connect。
+            scanForPeripherals()
+            return
+        }
+
+        let connectionUUID = binding.connectionUUID ?? binding.advertisementUUID
+        let known = centralMgr.retrievePeripherals(withIdentifiers: [connectionUUID])
         if let peripheral = known.first {
             AppLog.debug(.ble, "foundKnownPeripheral", [("id", "\(peripheral.identifier)"), ("state", "\(peripheral.state.rawValue)")])
             lock.withLock { scanner.monitoredPeripheral = peripheral }

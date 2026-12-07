@@ -45,6 +45,11 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     var scanMode = false
     var monitoredUUID: UUID?
     var monitoredUUIDs: Set<UUID> = []
+    /// 绑定记录：advertisementUUID 是稳定广播主键，connectionUUID 只用于 activePreferred。
+    var monitoredBinding: DeviceBinding?
+    var monitoredConnectionUUID: UUID? {
+        lock.withLock { monitoredBinding?.connectionUUID }
+    }
     var monitoredPeripheral: CBPeripheral?
     /// 是否被动模式：所有访问统一走 lock
     var passiveMode = false
@@ -93,10 +98,29 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         return raw
     }
 
+    /// 广播名是否可用于标记稳定广播来源：任一非空名称即可（peripheral/local/LE DB）。
+    static func shouldMarkAdvertisedWithName(peripheralName: String?, localName: String?, leName: String?) -> Bool {
+        [peripheralName, localName, leName].contains {
+            !($0?.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        }
+    }
+
     /// 是否应丢弃本次设备发现：仅在「非扫描模式 + 已绑定 + 非目标」时过滤。
     /// 扫描模式（用户点「更换设备」）必须放行其他设备，否则永远搜不到候选。
     static func shouldDropDiscovery(monitoredUUID: UUID?, isInList: Bool, scanMode: Bool) -> Bool {
         !scanMode && monitoredUUID != nil && !isInList
+    }
+
+    /// 广播匹配：advertisementUUID 永远可匹配；connectionUUID 只在主动连接策略下匹配。
+    static func shouldAcceptMonitoredAdvertisement(
+        advertisementUUID: UUID?,
+        connectionUUID: UUID?,
+        transport: DeviceTransportPolicy,
+        candidate: UUID
+    ) -> Bool {
+        guard let advertisementUUID else { return false }
+        if candidate == advertisementUUID { return true }
+        return transport == .activePreferred && candidate == connectionUUID
     }
 
     // MARK: - 扫描 / 监控生命周期
@@ -106,7 +130,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     /// 未绑定设备或主动轮询健康（readRSSI 驱动）时不需要。
     func computeAllowDuplicatesLocked() -> Bool {
         guard monitoredUUID != nil else { return false }
-        if passiveMode { return true }
+        if passiveMode || monitoredBinding?.transport == .advertisementOnly { return true }
         return !(host?.scheduler.isScheduled(.activePoll) ?? false)
     }
 
@@ -290,6 +314,12 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         if Self.shouldDropDiscovery(monitoredUUID: monitorInfo.monitoredUUID,
                                     isInList: monitorInfo.isInList,
                                     scanMode: monitorInfo.scanMode) {
+            if let name = peripheral.name, name.localizedCaseInsensitiveContains("watch") {
+                throttledBleLog("bindingIdentityMismatch", interval: 30.0, "bindingIdentityMismatch", [
+                    ("name", name),
+                    ("rssi", "\(rssi)")
+                ])
+            }
             return
         }
 
@@ -308,8 +338,21 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
             // Device 字段的创建/更新/比较统一在锁内完成（修复锁外写/锁内读竞态）；
             // 锁外仅执行 CoreBluetooth 调用与快照派发
             let (device, isNew, passedThreshold): (Device, Bool, Bool) = lock.withLock {
+                let advertisedLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
                 if let existing = devices[peripheral.identifier] {
                     existing.rssi = rssi
+                    if !existing.wasAdvertisedWithName,
+                       Self.shouldMarkAdvertisedWithName(
+                           peripheralName: peripheral.name,
+                           localName: advertisedLocalName,
+                           leName: leInfo?.name
+                       ) {
+                        existing.wasAdvertisedWithName = true
+                    }
+                    if existing.blName == nil, let leName = leInfo?.name,
+                       !leName.trimmingCharacters(in: .whitespaces).isEmpty {
+                        existing.blName = leName
+                    }
                     return (existing, false, false)
                 }
                 let d = Device(uuid: peripheral.identifier)
@@ -317,6 +360,11 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                     d.peripheral = peripheral
                     d.rssi = rssi
                     d.advData = advertisementData["kCBAdvDataManufacturerData"] as? Data
+                    d.wasAdvertisedWithName = Self.shouldMarkAdvertisedWithName(
+                        peripheralName: peripheral.name,
+                        localName: advertisedLocalName,
+                        leName: leInfo?.name
+                    )
                     if let info = leInfo {
                         d.blName = info.name
                         d.macAddr = info.macAddr
@@ -367,6 +415,13 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                         didConnect peripheral: CBPeripheral)
     {
         handler.centralManager(central, didConnect: peripheral)
+    }
+
+    func centralManager(_ central: CBCentralManager,
+                        didFailToConnect peripheral: CBPeripheral,
+                        error: Error?)
+    {
+        handler.centralManager(central, didFailToConnect: peripheral, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {

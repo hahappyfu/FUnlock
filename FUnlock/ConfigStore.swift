@@ -93,6 +93,24 @@ final class ConfigStore: @unchecked Sendable {
     }
     func string(forKey key: String) -> String? { defaults.string(forKey: key) }
 
+    // MARK: - 设备绑定
+
+    static let deviceBindingKey = "deviceBinding"
+
+    var deviceBinding: DeviceBinding? {
+        guard let data = defaults.data(forKey: Self.deviceBindingKey) else { return nil }
+        return try? JSONDecoder().decode(DeviceBinding.self, from: data)
+    }
+
+    func saveDeviceBinding(_ binding: DeviceBinding) {
+        guard let data = try? JSONEncoder().encode(binding) else { return }
+        defaults.set(data, forKey: Self.deviceBindingKey)
+    }
+
+    func clearDeviceBinding() {
+        defaults.removeObject(forKey: Self.deviceBindingKey)
+    }
+
     // MARK: - 全量设置导出/导入
 
     /// 可导出的业务 key（legacyKeys + 后续新增 key；不含 didMigrate 等内部标记）
@@ -225,7 +243,7 @@ final class ConfigStore: @unchecked Sendable {
         "shortcutOnUnlocked", "shortcutOnAway", "shortcutOnLost", "shortcutOnIntruded",
     ]
     /// Data 键（JSON payload）。
-    static let dataKeys: Set<String> = ["profiles"]
+    static let dataKeys: Set<String> = ["profiles", "deviceBinding"]
 
     /// 导入按 key 已知类型还原：Bool 兼容旧版 "1"/"0"；stringKeys 恒为 String（不误转 Int）。
     private static func decodeSettingValue(_ raw: String, key: String) -> Any {
@@ -259,7 +277,7 @@ final class ConfigStore: @unchecked Sendable {
 extension ConfigStore {
     /// 需要迁移的业务 key 全量清单（迁移时逐 key 搬迁）
     static let legacyKeys: [String] = [
-        "device", "deviceName", "enabled", "launchAtLogin",
+        "device", "deviceName", "deviceBinding", "enabled", "launchAtLogin",
         "lockRSSI", "unlockRSSI", "wakeAdvance", "preUnlockTrigger",
         "lockOnIdle", "passiveMode", "wakeOnProximity", "wakeWithoutUnlocking",
         "sleepDisplay", "screensaver", "pauseOnWiFi", "pauseOnWiFiSSID",

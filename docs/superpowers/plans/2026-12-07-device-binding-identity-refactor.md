@@ -241,6 +241,7 @@ git commit -m "feat(binding): select advertisement-only binding for Apple Watch"
 **Files:**
 - Modify: `FUnlock/FUn.swift`（`startMonitor(binding:)`、`startMonitor(uuid:)` wrapper、`unbindAllState` 清 binding、`isAdvertisementOnly`）
 - Modify: `FUnlock/BLEScanner.swift`（`monitoredBinding`、`monitoredConnectionUUID`、`computeAllowDuplicatesLocked`、纯匹配 helper）
+- Modify: `FUnlock/FUnManager.swift`（把 Task 2 的 `startMonitor(uuid:)` 调用替换为 `startMonitor(binding:)`）
 - Test: `FUnlockTests/IntegrationPipelineTests.swift`
 
 **Interfaces:**
@@ -297,6 +298,7 @@ Expected: FAIL with missing helper.
 - `computeAllowDuplicatesLocked()` returns `true` when `passiveMode || monitoredBinding?.transport == .advertisementOnly`.
 - `FUn.startMonitor(binding:)`: set `scanner.monitoredBinding`, `scanner.monitoredUUID = binding.advertisementUUID`, `scanner.monitoredUUIDs = [binding.advertisementUUID]` then insert `connectionUUID` if `.activePreferred`. Do not call `retrievePeripherals`/`connect` for `.advertisementOnly`; set `monitoredPeripheral = nil`. Schedule timers as existing `startMonitor`.
 - `startMonitor(uuid:)` wrapper creates `DeviceBinding(advertisementUUID: uuid, connectionUUID: uuid, displayName: "", transport: .activePreferred)` and calls `startMonitor(binding:)` (preserves old tests).
+- `FUnManager.selectDevice` 的 `fun.startMonitor(uuid: device.uuid)` 改为 `fun.startMonitor(binding: binding)`（Task 2 暂时使用旧 wrapper）。
 - `unbindAllState()` sets `scanner.monitoredBinding = nil` and clears set.
 
 - [ ] **Step 4: Run tests to verify**
@@ -307,7 +309,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FUnlock/FUn.swift FUnlock/BLEScanner.swift FUnlockTests/IntegrationPipelineTests.swift
+git add FUnlock/FUn.swift FUnlock/BLEScanner.swift FUnlock/FUnManager.swift FUnlockTests/IntegrationPipelineTests.swift
 git commit -m "feat(binding): separate advertisement identity from connection handle"
 ```
 
@@ -317,6 +319,7 @@ git commit -m "feat(binding): separate advertisement identity from connection ha
 
 **Files:**
 - Modify: `FUnlock/BLEPeripheralHandler.swift`
+- Modify: `FUnlock/FUn.swift`（`startMonitor(binding:)` 调用 `scanner.handler.resetConnectionPolicy()`）
 - Test: `FUnlockTests/UIAndUtilityTests.swift`
 
 **Interfaces:**
@@ -348,9 +351,11 @@ Expected: FAIL.
 - [ ] **Step 3: Implement**
 
 - In `handleMonitoredAdvertisement`: read binding via lock; use `BLEScanner.shouldAcceptMonitoredAdvertisement` and `transport`.
-  - `advertisementOnly` / global passive: report RSSI to host, never `connectMonitoredPeripheral()`.
+  - `advertisementOnly` / global passive: report RSSI to host, never `connectMonitoredPeripheral()`; do not set `monitoredPeripheral`.
   - `activePreferred`: report RSSI; connect only if `!isActiveModeActive` and `monitoredPeripheral` is available/known.
+- `didReadRSSI`/`didConnect`/`didDisconnect` 的 monitored 匹配必须同时接受 `scanner.monitoredUUID` 与 `scanner.monitoredConnectionUUID`（activePreferred 时两者可能不同）；`BLEScanner` 必须实现并转发 `centralManager(_:didFailToConnect:error:)` 到 handler，否则立即失败不会触发降级。
 - Add `private var consecutiveConnectFailures = 0` guarded by `lock`. Increment in `handleConnectionTimeout` / `didFailToConnect`; reset to 0 on `didConnect` and `didDisconnect` with no error. When `shouldDowngradeAfterConnectFailures(count)`, set a **runtime** `passiveFallbackActive = true` (private in handler), cancel `activePoll`, log `bindingRuntimePassiveFallback`, continue advertising without persisting transport.
+- 增加 `func resetConnectionPolicy()` 清空 failure count / passiveFallbackActive；`FUn.startMonitor(binding:)` 切换 binding 时调用，避免上一台设备的失败状态污染新绑定。
 - `startMonitor` for advertisementOnly should not populate `monitoredPeripheral`, so `connectMonitoredPeripheral` no-op.
 
 - [ ] **Step 4: Run policy test + existing scan tests**
@@ -380,6 +385,7 @@ git commit -m "feat(binding): advertise-only sampling and runtime connect fallba
 ```swift
 extension FUnManager {
     func restoreSavedBinding(_ binding: DeviceBinding)
+    static func legacyBindingNeedsUserSelection(deviceBinding: DeviceBinding?, legacyDevice: String?) -> Bool
 }
 ```
 
@@ -410,9 +416,14 @@ final class DeviceBindingMigrationTests: XCTestCase {
         ConfigStore.shared.defaults.set("Old Watch", forKey: "deviceName")
         ConfigStore.shared.clearDeviceBinding()
 
-        // AppDelegate restore path must not call startMonitor for legacy keys.
-        // Call the same guard used by restoreSavedDevice:
-        XCTAssertNil(ConfigStore.shared.deviceBinding)
+        XCTAssertTrue(FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: nil,
+            legacyDevice: ConfigStore.shared.string(forKey: "device")
+        ))
+        XCTAssertFalse(FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch", transport: .advertisementOnly),
+            legacyDevice: "old"
+        ))
     }
 }
 ```
@@ -427,14 +438,14 @@ Expected: FAIL until clear/restore implemented.
 - `FUnManager.persistDeviceSelection(_ binding: DeviceBinding)`: save to ConfigStore, `monitoredDeviceName = binding.displayName`, `fun.startMonitor(binding:)`.
 - `FUnManager.unbindDevice()`: `ConfigStore.shared.clearDeviceBinding()`, remove legacy `device`/`deviceName`, existing state cleanup.
 - `FUnManager.restoreSavedBinding(_ binding:)`: set `monitoredDeviceName`, `fun.startMonitor(binding:)`.
+- `FUnManager.legacyBindingNeedsUserSelection(deviceBinding:legacyDevice:)`: return `deviceBinding == nil && legacyDevice != nil`.
 - `AppDelegate.restoreSavedDevice()`:
   ```swift
   if let binding = ConfigStore.shared.deviceBinding {
       manager.restoreSavedBinding(binding)
-  } else if prefs.string(forKey: "device") != nil {
-      // Legacy binding cannot be trusted (may be a coworker's watch).
+  } else if FUnManager.legacyBindingNeedsUserSelection(
+      deviceBinding: nil, legacyDevice: prefs.string(forKey: "device")) {
       manager.monitoredDeviceName = nil
-      // Existing unbound Overview guide is shown; do not call startMonitor.
       AppLog.info(.ble, "legacyBindingNeedsUserSelection")
   }
   ```

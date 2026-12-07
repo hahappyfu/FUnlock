@@ -17,6 +17,11 @@ struct OverviewView: View {
     @State private var showUnbindConfirm = false
     @State private var isDeviceListExpanded = false
 
+    /// Apple Watch 只展示稳定广播候选；GATT 派生行不作为绑定入口。
+    private var bindableDevices: [DeviceSnapshot] {
+        frozenDevices.filter(\.isBindableAdvertisementCandidate)
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -249,9 +254,9 @@ struct OverviewView: View {
                     .controlSize(.small)
             }
         }
-        if !frozenDevices.isEmpty {
+        if !bindableDevices.isEmpty {
             VStack(spacing: 2) {
-                ForEach(frozenDevices, id: \.uuid) { device in
+                ForEach(bindableDevices, id: \.uuid) { device in
                     DeviceRowView(device: device) {
                         manager.selectDevice(device)
                         stopScan()
@@ -300,10 +305,10 @@ struct OverviewView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, FUnlockTheme.Space.sm)
 
-                if !frozenDevices.isEmpty {
+                if !bindableDevices.isEmpty {
                     Hairline()
                     VStack(spacing: 2) {
-                        ForEach(frozenDevices, id: \.uuid) { device in
+                        ForEach(bindableDevices, id: \.uuid) { device in
                             DeviceRowView(device: device) {
                                 manager.selectDevice(device)
                                 stopScan()

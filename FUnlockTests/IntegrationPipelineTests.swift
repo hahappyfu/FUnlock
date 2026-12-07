@@ -413,6 +413,45 @@ class PasswordChangeDegradationRecoveryIntegrationTests: XCTestCase {
 
 // MARK: - 扫描分离：UI 设备发现 vs 后台监控
 
+final class DeviceBindingScannerTests: XCTestCase {
+    func testAdvertisementOnlyAcceptsOnlyAdvertisementUUID() {
+        let ad = UUID()
+        XCTAssertTrue(BLEScanner.shouldAcceptMonitoredAdvertisement(
+            advertisementUUID: ad, connectionUUID: UUID(), transport: .advertisementOnly, candidate: ad))
+        XCTAssertFalse(BLEScanner.shouldAcceptMonitoredAdvertisement(
+            advertisementUUID: ad, connectionUUID: UUID(), transport: .advertisementOnly, candidate: UUID()))
+    }
+
+    func testActivePreferredAcceptsBothUUIDs() {
+        let ad = UUID(); let conn = UUID()
+        XCTAssertTrue(BLEScanner.shouldAcceptMonitoredAdvertisement(
+            advertisementUUID: ad, connectionUUID: conn, transport: .activePreferred, candidate: ad))
+        XCTAssertTrue(BLEScanner.shouldAcceptMonitoredAdvertisement(
+            advertisementUUID: ad, connectionUUID: conn, transport: .activePreferred, candidate: conn))
+    }
+
+    @MainActor
+    func testAdvertisementOnlyBindingSkipsConnectionTarget() {
+        let fun = FUn()
+        let ad = UUID()
+        let binding = DeviceBinding(advertisementUUID: ad, displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        fun.startMonitor(binding: binding)
+        XCTAssertEqual(fun.monitoredUUID, ad)
+        XCTAssertEqual(fun.scanner.monitoredBinding, binding)
+        XCTAssertNil(fun.scanner.monitoredPeripheral)
+    }
+
+    @MainActor
+    func testAdvertisementOnlyBindingDoesNotSchedulePairingCheck() {
+        let fun = FUn()
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        fun.startMonitor(binding: binding)
+        XCTAssertFalse(fun.scheduler.isScheduled(.pairingCheck))
+    }
+}
+
 @MainActor
 final class ScanSeparationTests: XCTestCase {
 
@@ -461,5 +500,22 @@ final class ScanSeparationTests: XCTestCase {
         manager.unbindDevice()
         XCTAssertNil(fun.monitoredUUID)
         XCTAssertTrue(fun.scanner.shouldStopCentralScanOnStopDiscovery())
+    }
+}
+
+@MainActor
+final class AdvertisementOnlyBindingIntegrationTests: XCTestCase {
+    func testAdvertisementOnlySamplesWithoutConnecting() {
+        let fun = FUn()
+        let id = UUID()
+        let binding = DeviceBinding(advertisementUUID: id, displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        fun.startMonitor(binding: binding)
+        fun.updateMonitoredPeripheral(-42)
+        XCTAssertGreaterThan(fun.signalSnapshot().effectiveRSSI, -55)
+        XCTAssertNotNil(fun.lastRealSampleTime)
+        XCTAssertNil(fun.scanner.monitoredPeripheral)
     }
 }

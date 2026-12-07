@@ -1201,3 +1201,25 @@ class OrchestratorGatesTests: XCTestCase {
         XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 1)
     }
 }
+
+@MainActor
+final class DeviceBindingPassivePolicyTests: XCTestCase {
+    func testAdvertisementOnlyBindingReportsPassiveToEngineConfig() {
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        fun.startMonitor(binding: binding)
+        XCTAssertTrue(fun.isAdvertisementOnly)
+        XCTAssertTrue(manager.currentEngineConfig().passiveMode)
+    }
+
+    func testGlobalPassiveModeOverridesActiveBinding() {
+        let fun = FUn()
+        let binding = DeviceBinding(advertisementUUID: UUID(), connectionUUID: UUID(),
+                                    displayName: "iPhone", transport: .activePreferred)
+        fun.startMonitor(binding: binding)
+        fun.setPassiveMode(true)
+        XCTAssertTrue(fun.isAdvertisementOnly)
+    }
+}

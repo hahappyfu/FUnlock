@@ -165,8 +165,8 @@ final class ConfigStoreTests: XCTestCase {
     /// 敏感键（Task 14 起不再参与导出/导入往返；单独用 testExportRedacts… 覆盖）
     private static let sensitiveKeysList = ["barkNotifyKey"]
     private static let dataKey = "profiles"
+    private static let deviceBindingKey = "deviceBinding"
     private static let doubleKey = "lastUpdateCheck"
-
     /// key 清单防漂移:全量往返的分组清单必须与 ConfigStore.exportableKeys 完全一致,
     /// 新增 key 漏登记会静默绕过往返校验
     func testRoundtripKeyListsCoverAllExportableKeys() {
@@ -174,6 +174,7 @@ final class ConfigStoreTests: XCTestCase {
         all.formUnion(Self.intKeys.keys)
         all.formUnion(Self.stringKeys.keys)
         all.insert(Self.dataKey)
+        all.insert(Self.deviceBindingKey)
         all.insert(Self.doubleKey)
         // 敏感键仍登记在 exportableKeys（白名单判定用），但导出/导入路径跳过
         all.formUnion(Self.sensitiveKeysList)
@@ -221,6 +222,9 @@ final class ConfigStoreTests: XCTestCase {
         for (key, value) in Self.intKeys { store.set(value, forKey: key) }
         for (key, value) in Self.stringKeys { store.set(value, forKey: key) }
         store.set(Data("{\"id\":\"work-profile\"}".utf8), forKey: Self.dataKey)
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        store.saveDeviceBinding(binding)
         // lastUpdateCheck 生产写入路径是裸 defaults.set(Double)(checkUpdate.swift)
         store.defaults.set(1_759_000_000.5, forKey: Self.doubleKey)
 
@@ -256,6 +260,7 @@ final class ConfigStoreTests: XCTestCase {
         }
         XCTAssertEqual(store.defaults.data(forKey: Self.dataKey),
                        Data("{\"id\":\"work-profile\"}".utf8), "Data key \(Self.dataKey) 往返不一致")
+        XCTAssertEqual(store.deviceBinding, binding, "deviceBinding 往返不一致")
 
         // finding(2026-09-28): lastUpdateCheck 生产写入为 Double,导出统一 "\(value)"
         // 字符串化,导入 decodeSettingValue 只还原 Bool/Int/Data/String → Double 变 String。
@@ -415,5 +420,28 @@ final class ConfigStoreTests: XCTestCase {
         let prodDefaults = UserDefaults(suiteName: ConfigStore.suiteName)
         XCTAssertNil(prodDefaults?.object(forKey: canaryKey),
                      "写入 ConfigStore.shared 绝不能穿透到生产配置域 \(ConfigStore.suiteName)")
+    }
+
+    // MARK: - 设备绑定
+
+    func testDeviceBindingRoundTripAndClear() {
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        store.saveDeviceBinding(binding)
+        XCTAssertEqual(store.deviceBinding, binding)
+        store.clearDeviceBinding()
+        XCTAssertNil(store.deviceBinding)
+    }
+
+    func testExportImportIncludesDeviceBinding() {
+        let binding = DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                    transport: .advertisementOnly)
+        store.saveDeviceBinding(binding)
+        guard let exported = store.exportAllSettings() else { return XCTFail("导出应成功") }
+        let importedSuite = "ConfigStoreTests-import-\(UUID().uuidString)"
+        let imported = ConfigStore(suiteName: importedSuite)
+        defer { imported.defaults.removePersistentDomain(forName: importedSuite) }
+        XCTAssertNotNil(imported.importAllSettings(json: exported))
+        XCTAssertEqual(imported.deviceBinding, binding)
     }
 }

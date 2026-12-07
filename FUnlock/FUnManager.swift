@@ -278,7 +278,7 @@ final class FUnManager {
             preferNativeWatchUnlock: ConfigStore.shared.bool(forKey: "preferNativeWatchUnlock", default: true),
             pauseOnWiFi: prefs.bool(forKey: "pauseOnWiFi"),
             pauseOnWiFiSSID: prefs.string(forKey: "pauseOnWiFiSSID") ?? "",
-            passiveMode: prefs.bool(forKey: "passiveMode"),
+            passiveMode: fun.isAdvertisementOnly,
             isKnownIPhone: isKnownIPhoneDevice(monitoredDeviceName)
         )
     }
@@ -573,14 +573,45 @@ final class FUnManager {
     }
 
     func selectDevice(_ device: DeviceSnapshot) {
-        persistDeviceSelection(uuid: device.uuid, name: device.name)
+        guard device.isBindableAdvertisementCandidate else {
+            AppLog.info(.ble, "bindingCandidateRejected", [
+                ("name", device.name),
+                ("model", device.model),
+            ])
+            return
+        }
+        let isWatch = device.isLikelyWatch
+        let binding = DeviceBinding(
+            advertisementUUID: device.uuid,
+            connectionUUID: isWatch ? nil : device.uuid,
+            displayName: device.name,
+            model: device.model,
+            manufacturer: device.manufacture,
+            transport: isWatch ? .advertisementOnly : .activePreferred
+        )
+        persistDeviceSelection(binding)
     }
 
-    private func persistDeviceSelection(uuid: UUID, name: String) {
-        fun.startMonitor(uuid: uuid)
-        monitoredDeviceName = name
-        prefs.set(uuid.uuidString, forKey: "device")
-        prefs.set(name, forKey: "deviceName")
+    private func persistDeviceSelection(_ binding: DeviceBinding) {
+        ConfigStore.shared.saveDeviceBinding(binding)
+        fun.startMonitor(binding: binding)
+        monitoredDeviceName = binding.displayName
+        onRSSIUpdated(rssi: nil, active: false)
+        updateConnected(false)
+        // 新 binding 已接管身份；旧 UUID 键不保留，避免旧版本/迁移路径误用。
+        prefs.removeObject(forKey: "device")
+        prefs.removeObject(forKey: "deviceName")
+    }
+
+    func restoreSavedBinding(_ binding: DeviceBinding) {
+        monitoredDeviceName = binding.displayName
+        fun.startMonitor(binding: binding)
+        onRSSIUpdated(rssi: nil, active: false)
+        updateConnected(false)
+    }
+
+    static func legacyBindingNeedsUserSelection(deviceBinding: DeviceBinding?, legacyDevice: String?) -> Bool {
+        deviceBinding == nil && legacyDevice != nil
     }
 
     func unbindDevice() {
@@ -601,6 +632,7 @@ final class FUnManager {
         monitoredDeviceName = nil
         watchAutoUnlockObserved = false
         l1TimeoutStreak = 0
+        ConfigStore.shared.clearDeviceBinding()
         prefs.removeObject(forKey: "device")
         prefs.removeObject(forKey: "deviceName")
         rssi = nil

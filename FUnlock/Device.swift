@@ -12,6 +12,8 @@ class Device: NSObject {
     var rssi: Int = 0
     var macAddr: String?
     var blName: String?
+    /// 首次广播发现时是否有可读名称；GATT 读取不会改写此来源标记。
+    var wasAdvertisedWithName = false
 
     override var description: String {
         get {
@@ -78,7 +80,8 @@ extension Device {
             manufacture: manufacture,
             model: model,
             macAddr: macAddr,
-            isMonitored: isMonitored
+            isMonitored: isMonitored,
+            wasAdvertisedWithName: wasAdvertisedWithName
         )
     }
 }

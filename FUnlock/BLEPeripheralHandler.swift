@@ -28,6 +28,37 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
     var lastEstimatedRSSI: Int = 0
     var lastReadAt = 0.0
 
+    /// 连续连接失败计数与本次运行的广播降级状态（由共享 lock 保护）。
+    private var consecutiveConnectFailures = 0
+    private var passiveFallbackActive = false
+    private var lastConnectFailureAt = Date.distantPast
+
+    /// 连续失败达到该次数后，本次运行降级为广播采样；不改变持久化的 transport。
+    static func shouldDowngradeAfterConnectFailures(_ count: Int) -> Bool {
+        count >= 2
+    }
+
+    /// 失败回调是否属于当前绑定：只有当前 advertisement/connection/monitored peripheral 的失败才计数。
+    static func isMonitoredPeripheralID(
+        _ candidate: UUID,
+        monitoredUUID: UUID?,
+        connectionUUID: UUID?,
+        monitoredPeripheralID: UUID?
+    ) -> Bool {
+        candidate == monitoredUUID
+            || candidate == connectionUUID
+            || candidate == monitoredPeripheralID
+    }
+
+    /// 绑定切换时清除上一台设备留下的连接失败/降级状态。
+    func resetConnectionPolicy() {
+        lock.withLock {
+            consecutiveConnectFailures = 0
+            passiveFallbackActive = false
+            lastConnectFailureAt = .distantPast
+        }
+    }
+
     var isActiveModeActive: Bool {
         scanner?.host?.scheduler.isScheduled(.activePoll) == true
     }
@@ -66,7 +97,12 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
     // MARK: - 连接生命周期
 
     func connectMonitoredPeripheral() {
-        guard let scanner = scanner, let p = lock.withLock({ scanner.monitoredPeripheral }) else { return }
+        guard let scanner = scanner else { return }
+        let canConnect = lock.withLock {
+            !passiveFallbackActive && !scanner.passiveMode &&
+            scanner.monitoredBinding?.transport != .advertisementOnly
+        }
+        guard canConnect, let p = lock.withLock({ scanner.monitoredPeripheral }) else { return }
 
         // Idk why but this works like a charm when 'didConnect' won't get called.
         // However, this generates warnings in the log.
@@ -78,6 +114,57 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         scanner.host?.scheduler.scheduleAfter(.peripheralConnectTimeout, interval: 60.0)
     }
 
+    /// 当前运行时的广播降级状态（仅供测试/诊断读取）。
+    var isPassiveFallbackActive: Bool {
+        lock.withLock { passiveFallbackActive }
+    }
+
+    /// 连接失败计数入口（internal，供回调与单测共用）：每次调用计一次失败，
+    /// 达到阈值后置本次运行的广播降级。不写持久化 transport。
+    @discardableResult
+    func recordConnectFailure() -> Bool {
+        lock.withLock {
+            consecutiveConnectFailures += 1
+            guard Self.shouldDowngradeAfterConnectFailures(consecutiveConnectFailures) else { return false }
+            let wasActive = passiveFallbackActive
+            passiveFallbackActive = true
+            if !wasActive {
+                AppLog.info(.ble, "bindingRuntimePassiveFallback", [
+                    ("count", "\(consecutiveConnectFailures)")
+                ])
+            }
+            return true
+        }
+    }
+
+    private func recordConnectFailureAndMaybeDowngrade(_ scanner: BLEScanner) -> Bool {
+        // handleConnectionTimeout 与 didFailToConnect 可能针对同一次尝试各回调一次，2 秒内去重。
+        let shouldCount: Bool = lock.withLock {
+            let now = Date()
+            guard now.timeIntervalSince(lastConnectFailureAt) >= 2.0 else { return false }
+            lastConnectFailureAt = now
+            return true
+        }
+        guard shouldCount else { return false }
+        return recordConnectFailure()
+    }
+
+    /// 仅对当前绑定设备的失败计数；扫描阶段其他候选的失败不得触发当前绑定的运行时降级。
+    @discardableResult
+    func recordConnectFailureIfMonitored(_ candidate: UUID) -> Bool {
+        guard let scanner = scanner else { return false }
+        let isMonitored = lock.withLock {
+            Self.isMonitoredPeripheralID(
+                candidate,
+                monitoredUUID: scanner.monitoredUUID,
+                connectionUUID: scanner.monitoredBinding?.connectionUUID,
+                monitoredPeripheralID: scanner.monitoredPeripheral?.identifier
+            )
+        }
+        guard isMonitored else { return false }
+        return recordConnectFailureAndMaybeDowngrade(scanner)
+    }
+
     func handleConnectionTimeout() {
         guard let scanner else { return }
         scanner.queue.async { [weak self] in
@@ -85,7 +172,12 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
             let p = self.lock.withLock { scanner.monitoredPeripheral }
             if let p, p.state == .connecting {
                 AppLog.error(.ble, "connectionTimeout", [("id", "\(p.identifier)")])
+                let shouldFallback = self.recordConnectFailureAndMaybeDowngrade(scanner)
                 scanner.centralMgr.cancelPeripheralConnection(p)
+                if shouldFallback {
+                    scanner.host?.scheduler.cancel(.activePoll)
+                    scanner.scanForPeripherals()
+                }
             }
         }
     }
@@ -100,10 +192,10 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         guard let scanner else { return }
         scanner.queue.async { [weak self] in
             guard let self, let scanner = self.scanner else { return }
-            let snapshot: (peripheral: CBPeripheral?, pollInterval: TimeInterval, lastRead: TimeInterval, passive: Bool) = self.lock.withLock {
-                (scanner.monitoredPeripheral, self.activePollInterval, self.lastReadAt, scanner.passiveMode)
+            let snapshot: (peripheral: CBPeripheral?, pollInterval: TimeInterval, lastRead: TimeInterval, passive: Bool, fallback: Bool) = self.lock.withLock {
+                (scanner.monitoredPeripheral, self.activePollInterval, self.lastReadAt, scanner.passiveMode, self.passiveFallbackActive)
             }
-            guard let peripheral = snapshot.peripheral, !snapshot.passive else { return }
+            guard let peripheral = snapshot.peripheral, !snapshot.passive, !snapshot.fallback else { return }
             if Date().timeIntervalSince1970 > snapshot.lastRead + Self.fallbackTimeout(forPollInterval: snapshot.pollInterval) {
                 AppLog.info(.ble, "fallbackToPassiveMode", [("id", "\(peripheral.identifier)")])
                 scanner.centralMgr.cancelPeripheralConnection(peripheral)
@@ -130,20 +222,43 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
     /// （自 BLEScanner.didDiscover 的 monitored 分支移入）
     func handleMonitoredAdvertisement(_ peripheral: CBPeripheral, rssi: Int) {
         guard let scanner = scanner else { return }
-        let isMonitored: Bool = lock.withLock {
-            guard scanner.monitoredUUIDs.contains(peripheral.identifier) else { return false }
-            let match = peripheral.identifier == scanner.monitoredUUID
-            if match && scanner.monitoredPeripheral == nil {
+        let (matched, canConnect): (Bool, Bool) = lock.withLock {
+            let binding = scanner.monitoredBinding
+            let advertisementUUID = binding?.advertisementUUID ?? scanner.monitoredUUID
+            let connectionUUID = binding?.connectionUUID
+            let policy = binding?.transport ?? .activePreferred
+            let accepted = BLEScanner.shouldAcceptMonitoredAdvertisement(
+                advertisementUUID: advertisementUUID,
+                connectionUUID: connectionUUID,
+                transport: policy,
+                candidate: peripheral.identifier
+            )
+            guard accepted else { return (false, false) }
+
+            let isAdvertisement = peripheral.identifier == advertisementUUID
+            let isConnection = connectionUUID == peripheral.identifier
+            let connectionTarget = isConnection || (isAdvertisement && (connectionUUID == nil || connectionUUID == advertisementUUID))
+            if policy == .activePreferred, !scanner.passiveMode, !passiveFallbackActive,
+               connectionTarget, scanner.monitoredPeripheral == nil {
                 scanner.monitoredPeripheral = peripheral
             }
-            return match
+            return (true,
+                    policy == .activePreferred && !scanner.passiveMode && !passiveFallbackActive && connectionTarget)
         }
-        guard isMonitored else { return }
+        guard matched else { return }
         // 扫描回调：上报宿主更新 presence 和锁定判断
         scanner.host?.scanner(scanner, didSampleMonitoredRSSI: rssi)
-        let shouldConnect = lock.withLock { !scanner.passiveMode } && !isActiveModeActive
-        if shouldConnect {
+        if canConnect && !isActiveModeActive {
             connectMonitoredPeripheral()
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard let scanner = scanner else { return }
+        AppLog.error(.ble, "connectFailed", [("id", "\(peripheral.identifier)"), ("error", error?.localizedDescription)])
+        if recordConnectFailureIfMonitored(peripheral.identifier) {
+            scanner.host?.scheduler.cancel(.activePoll)
+            scanner.scanForPeripherals()
         }
     }
 
@@ -153,10 +268,17 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         // scanMode 与 monitoredPeripheral 比较统一锁内快照（修复锁外读/锁外比较竞态）
         let (shouldDiscover, shouldActivate): (Bool, Bool) = lock.withLock {
             // 同 UUID 的新 CBPeripheral 实例可能不等于旧对象，按 identifier 匹配并刷新引用
+            let connectionUUID = scanner.monitoredBinding?.connectionUUID ?? scanner.monitoredUUID
             let isMonitored = peripheral.identifier == scanner.monitoredUUID
+                || peripheral.identifier == connectionUUID
                 || peripheral.identifier == scanner.monitoredPeripheral?.identifier
-            if peripheral.identifier == scanner.monitoredUUID {
-                scanner.monitoredPeripheral = peripheral
+            if isMonitored {
+                if peripheral.identifier == scanner.monitoredUUID || peripheral.identifier == connectionUUID {
+                    scanner.monitoredPeripheral = peripheral
+                }
+                consecutiveConnectFailures = 0
+                passiveFallbackActive = false
+                lastConnectFailureAt = .distantPast
             }
             return (scanner.scanMode, isMonitored && !scanner.passiveMode)
         }
@@ -177,8 +299,19 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         AppLog.info(.ble, "disconnected", [("id", "\(peripheral.identifier)"), ("error", error?.localizedDescription)])
         // 同 UUID 的新 CBPeripheral 实例可能不等于旧对象，按 identifier 匹配防漏触发重扫
         let isMonitored = lock.withLock {
-            peripheral.identifier == scanner.monitoredUUID ||
-            peripheral.identifier == scanner.monitoredPeripheral?.identifier
+            let connectionUUID = scanner.monitoredBinding?.connectionUUID ?? scanner.monitoredUUID
+            let monitored = Self.isMonitoredPeripheralID(
+                peripheral.identifier,
+                monitoredUUID: scanner.monitoredUUID,
+                connectionUUID: connectionUUID,
+                monitoredPeripheralID: scanner.monitoredPeripheral?.identifier
+            )
+            if monitored && error == nil {
+                consecutiveConnectFailures = 0
+                passiveFallbackActive = false
+                lastConnectFailureAt = .distantPast
+            }
+            return monitored
         }
         if isMonitored {
             invalidateAllTimers()
@@ -204,7 +337,8 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
             return
         }
         let shouldProcess: Bool = lock.withLock {
-            guard peripheral.identifier == scanner.monitoredUUID else { return false }
+            let connectionUUID = scanner.monitoredBinding?.connectionUUID ?? scanner.monitoredUUID
+            guard peripheral.identifier == scanner.monitoredUUID || peripheral.identifier == connectionUUID else { return false }
             if scanner.monitoredPeripheral == nil { scanner.monitoredPeripheral = peripheral }
             return true
         }
