@@ -84,6 +84,116 @@ final class LogRotatorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file).count, 2048, "轮转失败不得破坏原文件")
         XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
     }
+
+    func testMultiArchiveCreatesMillisecondBackupAndResolvesSameMillisecondCollision() throws {
+        let file = tempDir.appendingPathComponent("multi.log")
+        let fixedNow = Date(timeIntervalSince1970: 1_796_550_000.123)
+
+        // 连续 3 次同毫秒轮转：第 1 次生成 .old，第 2 次归档为 .<ts>.old，第 3 次冲突自动追加 -1
+        for round in 1...3 {
+            try Data(repeating: UInt8(64 + round), count: 2048).write(to: file)
+            XCTAssertTrue(LogRotator.rotateIfNeeded(url: file, maxBytes: 1024, keepBackups: 5, now: fixedNow))
+        }
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted()
+        let latest = tempDir.appendingPathComponent("multi.log.old")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: latest.path), "最新归档应保持 .old 命名")
+        XCTAssertEqual(try Data(contentsOf: latest), Data(repeating: 67, count: 2048))
+
+        let timestamped = files.filter { $0 != "multi.log.old" && $0.hasPrefix("multi.log.") && $0.hasSuffix(".old") }
+        XCTAssertEqual(timestamped.count, 2, "同毫秒冲突应追加序号，两份历史归档均不得丢失")
+        XCTAssertTrue(timestamped.contains { $0.contains("-1.old") }, "冲突档应带 -1 后缀")
+    }
+
+    func testMultiArchivePrunesByKeepBackupsAndMaxAge() throws {
+        let file = tempDir.appendingPathComponent("prune.log")
+        let baseNow = Date(timeIntervalSince1970: 1_796_550_000)
+
+        // 连续 5 次轮转，keepBackups = 3 → 保留 1 份 .old + 2 份历史时间戳档
+        for i in 0..<5 {
+            try Data(repeating: UInt8(70 + i), count: 2048).write(to: file)
+            let t = baseNow.addingTimeInterval(Double(i) * 10.0)
+            XCTAssertTrue(LogRotator.rotateIfNeeded(url: file, maxBytes: 1024, keepBackups: 3, maxAge: 3 * 86_400, now: t))
+        }
+
+        var timestamped = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+            .filter { $0 != "prune.log.old" && $0.hasPrefix("prune.log.") && $0.hasSuffix(".old") }
+            .sorted()
+        XCTAssertEqual(timestamped.count, 2, "keepBackups=3 时历史时间戳档应裁到 2 份（加 .old 共 3 份）")
+
+        // 把其中 1 份历史档 mtime 设为 4 天前，再触发轮转 → 应按 maxAge=3天清理
+        let staleURL = tempDir.appendingPathComponent(timestamped[0])
+        let staleDate = baseNow.addingTimeInterval(-4 * 86_400)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleURL.path)
+
+        try Data(repeating: 80, count: 2048).write(to: file)
+        XCTAssertTrue(LogRotator.rotateIfNeeded(
+            url: file, maxBytes: 1024, keepBackups: 12, maxAge: 3 * 86_400,
+            now: baseNow.addingTimeInterval(60.0)
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleURL.path), "超过 maxAge 的历史归档应被清理")
+
+        timestamped = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+            .filter { $0 != "prune.log.old" && $0.hasPrefix("prune.log.") && $0.hasSuffix(".old") }
+        XCTAssertEqual(timestamped.count, 2, "未过期历史档 + 本次从 .old 归档的新档共 2 份应保留")
+    }
+}
+
+// MARK: - P1-1：BLE / LockTick 降噪门控纯函数测试
+
+final class LogThrottleGateTests: XCTestCase {
+
+    func testBLELogChangeGateDeadbandMinIntervalAndHeartbeat() {
+        let gate = BLELogChangeGate(rssiDeadband: 2, minInterval: 2.0, heartbeatInterval: 30.0)
+        let t0 = Date(timeIntervalSince1970: 1_796_550_000)
+
+        XCTAssertTrue(gate.shouldLog(signature: "connected|true", rssi: -73, now: t0),
+                      "首次采样必须放行")
+        XCTAssertFalse(gate.shouldLog(signature: "connected|true", rssi: -68, now: t0.addingTimeInterval(1.0)),
+                       "即使 RSSI 变化 ≥2dB，未满 minInterval=2s 也应拦截防抖动风暴")
+        XCTAssertFalse(gate.shouldLog(signature: "connected|true", rssi: -74, now: t0.addingTimeInterval(2.5)),
+                       "仅 1dB 抖动（< 死区 2dB）且签名未变应拦截")
+        XCTAssertTrue(gate.shouldLog(signature: "connected|true", rssi: -71, now: t0.addingTimeInterval(2.6)),
+                      "满 2s 且 |rssi - lastLoggedRSSI| >= 2dB 应立即放行")
+        XCTAssertTrue(gate.shouldLog(signature: "scanning|false", rssi: -71, now: t0.addingTimeInterval(5.0)),
+                      "非 RSSI 签名变化且满 2s 应立即放行")
+        XCTAssertFalse(gate.shouldLog(signature: "scanning|false", rssi: -71, now: t0.addingTimeInterval(20.0)),
+                       "稳态未满 30s 心跳应拦截")
+        XCTAssertTrue(gate.shouldLog(signature: "scanning|false", rssi: -71, now: t0.addingTimeInterval(35.0)),
+                      "稳态满 30s 应触发心跳放行")
+    }
+
+    func testLockTickLogGateSignatureNearAndFarFromThreshold() {
+        // 远离阈值（eff >= threshold + 5）：签名不含 eff
+        XCTAssertEqual(
+            LockTickLogGate.makeSignature(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -68.0),
+            "true|false|-73"
+        )
+        XCTAssertEqual(
+            LockTickLogGate.makeSignature(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -60.0),
+            "true|false|-73"
+        )
+        // 近阈值（eff < threshold + 5）：签名含整数 eff
+        XCTAssertEqual(
+            LockTickLogGate.makeSignature(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -68.1),
+            "true|false|-73|-68"
+        )
+
+        let gate = LockTickLogGate(heartbeatInterval: 60.0)
+        let t0 = Date(timeIntervalSince1970: 1_796_550_000)
+
+        XCTAssertTrue(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -65.0, now: t0))
+        XCTAssertFalse(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -60.0, now: t0.addingTimeInterval(10.0)),
+                       "远离阈值时 eff 变化不触发重打")
+        XCTAssertTrue(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -60.0, now: t0.addingTimeInterval(60.0)),
+                      "满 60s 应放行心跳")
+        XCTAssertTrue(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -70.0, now: t0.addingTimeInterval(65.0)),
+                      "进入近阈值区间签名含 eff 应立即放行")
+        XCTAssertTrue(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -71.0, now: t0.addingTimeInterval(66.0)),
+                      "近阈值整数 eff 变化应立即放行")
+        XCTAssertFalse(gate.shouldLog(presence: true, hasTimer: false, threshold: -73, effectiveRSSI: -71.2, now: t0.addingTimeInterval(67.0)),
+                       "近阈值同整数 eff 重复调用应抑制")
+    }
 }
 
 // MARK: - DebugLog（debug.log）
@@ -179,6 +289,22 @@ final class TimingLogRotationTests: XCTestCase {
         let content = try String(contentsOf: log, encoding: .utf8)
         let count = content.components(separatedBy: "event=attemptAutoUnlock").count - 1
         XCTAssertEqual(count, 1, "同一事件名 1 秒内最多写 1 条，动态 RSSI 不参与限流 key")
+    }
+
+    /// P1-2：level=1 与 level=2 使用独立限流 key，避免 L1 失败 1ms 后吞掉 L2 失败日志
+    func testTimingLogEventKeyDistinguishesKeystrokeLevels() throws {
+        XCTAssertEqual(timingLogEventKey("event=keystrokeLevelFailed level=1"), "keystrokeLevelFailed:1")
+        XCTAssertEqual(timingLogEventKey("event=keystrokeLevelFailed level=2"), "keystrokeLevelFailed:2")
+        XCTAssertEqual(timingLogEventKey("event=keystrokeLevelSuccess level=2"), "keystrokeLevelSuccess:2")
+
+        timingLog("event=keystrokeLevelFailed level=1")
+        timingLog("event=keystrokeLevelFailed level=2")
+        flushTimingLogForTesting()
+
+        let log = tempDir.appendingPathComponent("timing.log")
+        let content = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(content.contains("event=keystrokeLevelFailed level=1"), "L1 失败日志应落盘")
+        XCTAssertTrue(content.contains("event=keystrokeLevelFailed level=2"), "同秒内 L2 失败日志不得被 L1 节流吞掉")
     }
 }
 

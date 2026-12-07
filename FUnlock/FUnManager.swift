@@ -114,6 +114,15 @@ final class FUnManager {
     /// （在 init 末尾装配；强持有，orchestrator 以 unowned 反向引用本类）
     private(set) var orchestrator: UnlockOrchestrator!
 
+    /// 启动时锁屏态校准：应用在锁屏/息屏/屏保状态下启动时对齐 `state.screen`，
+    /// 仅在真实状态非 `.unlocked` 时应用，避免默认 `.unlocked` 引发注入阶段安全门控空转。
+    func reconcileScreenStateAtLaunch() {
+        let detected = SystemInteractionService.shared.initialScreenState()
+        guard detected != .unlocked else { return }
+        state.screen = detected
+        AppLog.info(.sm, "reconcileScreenStateAtLaunch", [("screen", "\(detected)")])
+    }
+
     /// 漏收解锁通知自愈：会话已明确解锁但本地仍是陈旧锁定/手动锁态时，对齐为 unlocked。
     /// 注意：displaySleeping / screensaver 是真实电源/屏保状态，不在此处覆盖。
     func reconcileUnlockedSessionIfNeeded() {
@@ -565,11 +574,6 @@ final class FUnManager {
 
     func selectDevice(_ device: DeviceSnapshot) {
         persistDeviceSelection(uuid: device.uuid, name: device.name)
-    }
-
-    /// 自动重绑验证通过（GATT 型号 Watch*）：静默切换绑定并持久化，用户无感
-    func applyAutoRebind(uuid: UUID, name: String) {
-        persistDeviceSelection(uuid: uuid, name: name)
     }
 
     private func persistDeviceSelection(uuid: UUID, name: String) {

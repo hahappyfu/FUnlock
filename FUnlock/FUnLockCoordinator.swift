@@ -32,6 +32,43 @@ private final class HeartbeatLogGate: @unchecked Sendable {
 
 private let heartbeatLogGate = HeartbeatLogGate()
 
+/// applyLockTimer / applyLockTimerSkipped 日志降频器：
+/// 签名 = presence|hasTimer|threshold，仅在 eff < threshold + 5 时纳入整数 eff；
+/// 签名变化或每 60s 心跳放行，消除 1Hz 无变化刷屏。
+final class LockTickLogGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let heartbeatInterval: TimeInterval
+    private var lastSignature: String?
+    private var lastLogTime: Date = .distantPast
+
+    init(heartbeatInterval: TimeInterval = 60.0) {
+        self.heartbeatInterval = heartbeatInterval
+    }
+
+    static func makeSignature(presence: Bool, hasTimer: Bool, threshold: Int, effectiveRSSI: Double) -> String {
+        if effectiveRSSI < Double(threshold) + 5.0 {
+            return "\(presence)|\(hasTimer)|\(threshold)|\(Int(effectiveRSSI.rounded()))"
+        }
+        return "\(presence)|\(hasTimer)|\(threshold)"
+    }
+
+    func shouldLog(presence: Bool, hasTimer: Bool, threshold: Int, effectiveRSSI: Double, now: Date = Date()) -> Bool {
+        let sig = Self.makeSignature(
+            presence: presence, hasTimer: hasTimer, threshold: threshold, effectiveRSSI: effectiveRSSI
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        if lastSignature != sig || now.timeIntervalSince(lastLogTime) >= heartbeatInterval {
+            lastSignature = sig
+            lastLogTime = now
+            return true
+        }
+        return false
+    }
+}
+
+private let lockTickLogGate = LockTickLogGate()
+
 /// FUn 的锁定时延与心跳状态机（自 FUn.swift 抽离，保持单文件 <300 行）：
 /// - 信号超时链：resetSignalTimer / markSignalLost（3 次连续超时判定离场）
 /// - 有效信号衰减：decayedEffectiveRSSI / getEffectiveRSSI（采样中断期的温和衰减）
@@ -86,11 +123,13 @@ extension FUn {
     func getEffectiveRSSI() -> Double {
         // 阈值、信号状态与轮询间隔锁内一次快照（修复裸读竞态）
         let timerActive = scheduler.isScheduled(.lockConfirm)
-        let (lastRecv, effRSSI, uRSSI, lRSSI, pollBefore, activePoll) = lock.withLock {
+        let (lastRecv, effRSSI, uRSSI, lRSSI, pollBefore, activePoll, nearFieldLoss) = lock.withLock {
             (lastReceiveTime, effectiveRSSI, _unlockRSSI, _lockRSSI,
-             pollIntervalBeforeLockTimer, scanner.handler.activePollInterval)
+             pollIntervalBeforeLockTimer, scanner.handler.activePollInterval, nearFieldLinkLoss)
         }
-        let elapsed = Date().timeIntervalSince(lastRecv)
+        // 近场断连冻结衰减：没有真实采样时不得用合成衰减制造"离开"证据；
+        // 真实离场由信号超时链（3 次 × signalTimeout）兜底
+        let elapsed = nearFieldLoss ? 0 : Date().timeIntervalSince(lastRecv)
         // 封顶与锁定阈值联动（强在场信号突然消失时心跳锁路径仍能触发）
         let lockThreshold = SignalHysteresisEngine.resolvedLockThreshold(unlockRSSI: uRSSI, lockRSSI: lRSSI)
         // 锁屏计时器在途时使用启动前保存的间隔，防止切到 0.5s 快档后免罚期骤降
@@ -134,6 +173,40 @@ extension FUn {
     }
 
     // MARK: - 信号超时链
+
+    /// UI 信号陈旧判定周期（s）：至少 15s，8s 慢轮询档为 18s（覆盖 2 个完整周期 + 2s 容差），
+    /// 避免慢轮询正常采样间隙被误判为无信号。
+    static func signalStaleInterval(forPollInterval pollInterval: TimeInterval) -> TimeInterval {
+        max(15.0, pollInterval * 2.0 + 2.0)
+    }
+
+    /// 顺延 UI 信号陈旧截止时间（每次收到真实 BLE 采样调用）
+    func resetSignalStaleTimer() {
+        let pollInterval = lock.withLock { scanner.handler.activePollInterval }
+        scheduler.scheduleAfter(.signalStale, interval: Self.signalStaleInterval(forPollInterval: pollInterval))
+    }
+
+    /// UI 信号陈旧到期：仅通知 UI 清空 RSSI（`-- dBm` / `无信号`、`connected = false`），
+    /// 不碰 `presence` / `effectiveRSSI` / `pipeline`，不触发锁屏（与 `lockOnIdle` 解耦）。
+    func handleSignalStaleTick() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let shouldClearUI: Bool = self.lock.withLock {
+                guard self.scanner.monitoredUUID != nil else { return false }
+                let staleThreshold = Self.signalStaleInterval(forPollInterval: self.scanner.handler.activePollInterval)
+                guard let lastReal = self.lastRealSampleTime else { return true }
+                // 若排队期间刚收到新真实采样，放弃清空 UI
+                return now.timeIntervalSince(lastReal) >= staleThreshold
+            }
+            guard shouldClearUI else { return }
+            self.resetDisplayRSSIDispatchThrottler()
+            AppLog.debug(.ble, "signalStale", [("reason", "noRealSample")])
+            Task { @MainActor [weak self] in
+                self?.delegate?.updateRSSI(rssi: nil, active: false)
+            }
+        }
+    }
 
     /// 事件驱动的信号超时链（幂等「确保存在」）：由 LiveDeadlineScheduler 单一调度器管理 `.signalTimeout`。
     func resetSignalTimer() {
@@ -208,11 +281,14 @@ extension FUn {
             let was = presence
             presence = false
             signalLostCount = 0
+            nearFieldLinkLoss = false
             if effectiveRSSI > -100.0 {
                 effectiveRSSI = -100.0
             }
             return was
         }
+        scheduler.cancel(.signalStale)
+        resetDisplayRSSIDispatchThrottler()
         AppLog.info(.lock, "deviceLost", [("reason", "consecutiveTimeouts"), ("count", "3")])
         Task { @MainActor [weak self] in
             self?.delegate?.updateRSSI(rssi: nil, active: false)
@@ -359,23 +435,53 @@ extension FUn {
         scanner.handler.triggerImmediateRSSIProbe()
     }
 
-    /// 信号加深时缩短已有锁计时器（横盘 20s → 深衰落 4s）；只缩不延长。
+    /// 双向动态重评已有锁计时器：
+    /// - 信号加深（横盘 35s / 下探 10s → 深衰落 4s）：立即缩短，保证真实离开快锁；
+    /// - 姿态骤降后止跌横盘（下探 10s → 浅衰落横盘 35s）：若处于空闲余温窗则取消误锁，否则升档延长，
+    ///   避免手腕放桌下瞬间负斜率锁死 10s 快锁导致当面误锁。
     private func reevaluateLockTimer(effectiveRSSI: Double, lockThreshold: Int) {
-        let (startedAt, duration, byDisconnect) = lock.withLock {
-            (lockTimerStartedAt, lockTimerDuration, lockTimerStartedByDisconnect)
+        let (startedAt, duration, byDisconnect, slope) = lock.withLock {
+            (lockTimerStartedAt, lockTimerDuration, lockTimerStartedByDisconnect, pipeline.smoothedSlope)
         }
         guard !byDisconnect, startedAt != .distantPast, duration > 0 else { return }
+        let fade = SignalHysteresisEngine.lockFadeKind(
+            effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold, slope: slope)
         let desired = lockTimeout(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold)
         let elapsed = Date().timeIntervalSince(startedAt)
-        guard desired < duration - 0.5 else { return }
-        lock.withLock { lockTimerDuration = desired }
-        scheduler.scheduleAfter(.lockConfirm, interval: max(0.1, desired - elapsed))
-        AppLog.info(.lock, "lockTimerShortened", [
-            ("eff", String(format: "%.1f", effectiveRSSI)),
-            ("threshold", "\(lockThreshold)"),
-            ("from", String(format: "%.1fs", duration)),
-            ("to", String(format: "%.1fs", desired)),
-        ])
+
+        if desired < duration - 0.5 {
+            lock.withLock { lockTimerDuration = desired }
+            scheduler.scheduleAfter(.lockConfirm, interval: max(0.1, desired - elapsed))
+            AppLog.info(.lock, "lockTimerShortened", [
+                ("eff", String(format: "%.1f", effectiveRSSI)),
+                ("threshold", "\(lockThreshold)"),
+                ("from", String(format: "%.1fs", duration)),
+                ("to", String(format: "%.1fs", desired)),
+            ])
+        } else if fade == .plateau && desired > duration + 0.5 {
+            if shouldSuppressLockForUserActivity(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold) {
+                scheduler.cancel(.lockConfirm)
+                lock.withLock {
+                    clearProximityTimerLocked()
+                    lastReceiveTime = Date()
+                    pipeline.decayBaseline = Date()
+                }
+                AppLog.info(.lock, "lockTimerCancelledByPlateauWarm", [
+                    ("eff", String(format: "%.1f", effectiveRSSI)),
+                    ("threshold", "\(lockThreshold)"),
+                    ("idleSeconds", String(format: "%.1f", userIdleSeconds)),
+                ])
+                return
+            }
+            lock.withLock { lockTimerDuration = desired }
+            scheduler.scheduleAfter(.lockConfirm, interval: max(1.0, desired - elapsed))
+            AppLog.info(.lock, "lockTimerExtendedToPlateau", [
+                ("eff", String(format: "%.1f", effectiveRSSI)),
+                ("threshold", "\(lockThreshold)"),
+                ("from", String(format: "%.1fs", duration)),
+                ("to", String(format: "%.1fs", desired)),
+            ])
+        }
     }
 
     /// 断连确认：弱信号断连 5s、近场闪断 10s；断连期间忽略陈旧 RSSI，重连采样会取消计时器。
@@ -513,7 +619,13 @@ extension FUn {
         } else {
             let curPresence = lock.withLock { presence }
             let hasTimer = scheduler.isScheduled(.lockConfirm)
-            AppLog.debug(.lock, "applyLockTimer", [("eff", String(format: "%.1f", effectiveRSSI)), ("threshold", "\(Int(threshold))"), ("presence", "\(curPresence)"), ("hasTimer", "\(hasTimer)")])
+            let shouldLogLockTick = lockTickLogGate.shouldLog(
+                presence: curPresence, hasTimer: hasTimer,
+                threshold: decision.lockThreshold, effectiveRSSI: effectiveRSSI
+            )
+            if shouldLogLockTick {
+                AppLog.debug(.lock, "applyLockTimer", [("eff", String(format: "%.1f", effectiveRSSI)), ("threshold", "\(Int(threshold))"), ("presence", "\(curPresence)"), ("hasTimer", "\(hasTimer)")])
+            }
             if curPresence && !hasTimer {
                 // 冷静期：刚解锁后不立即触发锁定，防止 effectiveRSSI 衰减导致振荡
                 let lastUnlock = lock.withLock { lastProximityEventTime }
@@ -561,7 +673,9 @@ extension FUn {
             } else if curPresence && hasTimer {
                 self.reevaluateLockTimer(effectiveRSSI: effectiveRSSI, lockThreshold: decision.lockThreshold)
             } else {
-                AppLog.debug(.lock, "applyLockTimerSkipped", [("presence", "\(curPresence)"), ("hasTimer", "\(hasTimer)")])
+                if shouldLogLockTick {
+                    AppLog.debug(.lock, "applyLockTimerSkipped", [("presence", "\(curPresence)"), ("hasTimer", "\(hasTimer)")])
+                }
             }
         }
     }

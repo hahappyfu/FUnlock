@@ -50,14 +50,11 @@ protocol FUnDelegate: AnyObject {
     func bluetoothPowerRecovered()
     func onDeviceApproached()
     func devicePairingMayHaveExpired()
-    /// 自动重绑候选通过 GATT 型号验证：宿主静默切换绑定并持久化
-    func autoRebindVerified(uuid: UUID, name: String)
 }
 
 extension FUnDelegate {
     func bluetoothPowerRecovered() {}
     func devicePairingMayHaveExpired() {}
-    func autoRebindVerified(uuid: UUID, name: String) {}
 }
 
 /// BLE 中央管理器（协调 Facade）。
@@ -168,6 +165,10 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     /// 用于检测绑定设备长期完全无信号（如 macOS 解除配对导致随机地址轮换、旧 UUID 失效）
     var lastRealSampleTime: Date?
     var monitorStartedAt: Date = Date()
+    /// 近场断连标记：断连前信号高于锁定阈值（链路闪断/身份轮换）时置位。
+    /// 置位期间冻结有效信号衰减，避免合成衰减把在场的强信号"算"到锁定阈值以下；
+    /// 真实离场由信号超时链（3 次 × signalTimeout）兜底，任何真实采样或 startMonitor 清除。
+    var nearFieldLinkLoss = false
 
     /// 绑定设备持续无真实 BLE 样本超过该阈值后，提示用户检查蓝牙配对并手动重新绑定
     static let pairingExpiredThreshold: TimeInterval = 180.0
@@ -191,19 +192,6 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
 
     func startScanning() {
         scanner.startScanning()
-    }
-
-    /// 开启自动重绑窗口（配对疑似失效 + 用户在场时由 AppDelegate 调用，幂等）
-    func armAutoRebind() {
-        scanner.armAutoRebind()
-    }
-
-    func disarmAutoRebind() {
-        scanner.disarmAutoRebind()
-    }
-
-    var autoRebindArmed: Bool {
-        scanner.isAutoRebindActive
     }
 
     func stopScanning() {
@@ -251,13 +239,14 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             lockTimerStartedByDisconnect = false
             lockTimerBypassInputWarm = false
             scanner.monitoredUUIDs = [uuid]
-            scanner.autoRebindActive = false
+            nearFieldLinkLoss = false
             return old
         }
 
         scheduler.cancel(.activePoll)
         scheduler.cancel(.peripheralConnectTimeout)
         scheduler.cancel(.signalTimeout)
+        scheduler.cancel(.signalStale)
         scheduler.cancel(.pairingCheck)
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
@@ -284,6 +273,7 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
 
     func invalidateAllTimers() {
         scheduler.cancel(.signalTimeout)
+        scheduler.cancel(.signalStale)
         scheduler.cancel(.pairingCheck)
         scheduler.cancel(.lockConfirm)
         scheduler.cancel(.heartbeat)
@@ -344,6 +334,8 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         switch id {
         case .signalTimeout:
             handleSignalTimeoutTick()
+        case .signalStale:
+            handleSignalStaleTick()
         case .pairingCheck:
             handlePairingCheckTick()
         case .heartbeat:
@@ -374,31 +366,25 @@ extension FUn {
         updateMonitoredPeripheral(rssi)
     }
 
-    /// 自动重绑候选通过 GATT 型号验证：锁内摘旗标后再切换，确保一次失效周期只重绑一次
-    func scanner(_ scanner: BLEScanner, didVerifyWatchModelFor deviceId: UUID, name: String) {
-        let oldUUID: UUID? = lock.withLock {
-            guard scanner.autoRebindActive, scanner.monitoredUUID != deviceId else { return nil }
-            scanner.autoRebindActive = false
-            return scanner.monitoredUUID
-        }
-        guard let oldUUID else { return }
-        AppLog.info(.ble, "autoRebindMonitoredDevice", [
-            ("old", "\(oldUUID)"),
-            ("new", "\(deviceId)"),
-            ("name", name),
-        ])
-        Task { @MainActor [weak self] in
-            self?.delegate?.autoRebindVerified(uuid: deviceId, name: name)
-        }
-    }
-
     func scannerDidDisconnectMonitored(_ scanner: BLEScanner) {
         let snapshot = lock.withLock {
             signalLostCount = 0
             return (effectiveRSSI, _unlockRSSI, _lockRSSI, presence)
         }
-        // 断连融合：弱信号断连快速确认，近场闪断给 10s 重连宽限；重连采样会自动取消计时器。
+        // 断连不等于离场：只有断连前信号已跌破锁定阈值才启动快锁；
+        // 近场闪断（链路抖动/手表身份轮换）冻结衰减交给信号超时链兜底，避免 -55 强信号误锁
         guard snapshot.3, snapshot.2 != Self.LOCK_DISABLED else { return }
+        let lockThreshold = SignalHysteresisEngine.resolvedLockThreshold(unlockRSSI: snapshot.1, lockRSSI: snapshot.2)
+        let shouldQuickLock = SignalHysteresisEngine.shouldStartDisconnectLock(
+            preDisconnectRSSI: snapshot.0, lockThreshold: lockThreshold)
+        lock.withLock { nearFieldLinkLoss = !shouldQuickLock }
+        guard shouldQuickLock else {
+            AppLog.info(.lock, "nearFieldLinkLossHold", [
+                ("preEff", String(format: "%.1f", snapshot.0)),
+                ("threshold", "\(lockThreshold)"),
+            ])
+            return
+        }
         let timeout = SignalHysteresisEngine.disconnectLockTimeout(
             preDisconnectRSSI: snapshot.0,
             unlockRSSI: snapshot.1
@@ -469,10 +455,10 @@ extension FUn {
         signalTimeout
     }
 
-    /// 监控设备信号是否仍在活跃窗口内（15s 内收到过广播/readRSSI）。
-    /// 供菜单栏 connected 状态及时下线，而不是等 3 次 signalTimeout（最长 180s）。
+    /// 监控设备信号是否仍在活跃窗口内（maxAge 内收到过真实 BLE 广播/readRSSI）。
+    /// 使用 lastRealSampleTime 而非 lastReceiveTime，避免 lockOnIdle 键鼠活跃伪造「仍有信号」。
     func isDeviceSignalAlive(now: Date = Date(), maxAge: TimeInterval = 15.0) -> Bool {
-        let last = lock.withLock { lastReceiveTime }
+        guard let last = lock.withLock({ lastRealSampleTime }) else { return false }
         return now.timeIntervalSince(last) <= maxAge
     }
 

@@ -175,8 +175,8 @@ public enum EngineReducer {
         case .signalTimeout:
             reduceSignalTimeoutDeadline(state: &state, idleSeconds: idleSeconds, currentSSID: currentSSID, config: config, now: now, effects: &effects)
 
-        case .pairingCheck:
-            // 运行时定时器，仅由 FUn 的配对失效检测消费，不改变纯状态机。
+        case .pairingCheck, .signalStale:
+            // 运行时定时器，仅由 FUn 的配对失效检测 / UI 信号陈旧判定消费，不改变纯状态机。
             break
 
         case .heartbeat:

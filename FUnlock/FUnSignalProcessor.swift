@@ -50,6 +50,54 @@ private let displayRSSIDispatchThrottler = DisplayRSSIDispatchThrottler()
 /// 线程契约：所有共享状态由 FUn.lock（UnfairLock）保护；unlockRSSI/lockRSSI 的判定读
 /// 统一锁内成对快照（`_unlockRSSI`/`_lockRSSI`）；向 delegate 的派发统一走 Task { @MainActor }。
 /// 预唤醒 EMA 仅由 bleQueue 采样经 processSignal 驱动，主线程等外部消费者仅读 currentSmoothedRSSI。
+/// BLE 调试日志门控（变化触发 + 真实死区 + 最小间隔 + 心跳）：
+/// 替代原 1s 固定节流，将稳态 updateMonitored/checkProximity 日志压缩到 <2MB/天。
+final class BLELogChangeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let rssiDeadband: Int
+    private let minInterval: TimeInterval
+    private let heartbeatInterval: TimeInterval
+    private var lastSignature: String?
+    private var lastLoggedRSSI: Int?
+    private var lastLogTime: Date = .distantPast
+
+    init(rssiDeadband: Int = 2, minInterval: TimeInterval = 2.0, heartbeatInterval: TimeInterval = 30.0) {
+        self.rssiDeadband = rssiDeadband
+        self.minInterval = minInterval
+        self.heartbeatInterval = heartbeatInterval
+    }
+
+    func shouldLog(signature: String, rssi: Int, now: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let prevSig = lastSignature, let prevRSSI = lastLoggedRSSI else {
+            lastSignature = signature
+            lastLoggedRSSI = rssi
+            lastLogTime = now
+            return true
+        }
+        let elapsed = now.timeIntervalSince(lastLogTime)
+        let changed = (signature != prevSig) || (abs(rssi - prevRSSI) >= rssiDeadband)
+        if changed {
+            guard elapsed >= minInterval else { return false }
+            lastSignature = signature
+            lastLoggedRSSI = rssi
+            lastLogTime = now
+            return true
+        }
+        if elapsed >= heartbeatInterval {
+            lastSignature = signature
+            lastLoggedRSSI = rssi
+            lastLogTime = now
+            return true
+        }
+        return false
+    }
+}
+
+private let updateMonitoredLogGate = BLELogChangeGate()
+private let checkProximityLogGate = BLELogChangeGate()
+
 extension FUn {
     /// 跨线程共享信号状态的锁内快照（Manager/UI 统一走快照，避免逐字段裸读）
     struct SignalSnapshot {
@@ -85,6 +133,11 @@ extension FUn {
         lock.withLock { scanner.monitoredPeripheral }
     }
 
+    /// 重置 UI RSSI 派发节流缓存：信号陈旧/失联后调用，确保恢复同值采样时必刷新 UI
+    func resetDisplayRSSIDispatchThrottler() {
+        displayRSSIDispatchThrottler.reset()
+    }
+
     /// 锁内重置解绑状态（unbindDevice 改用它，替代 Manager 无锁覆写）
     func unbindAllState() {
         lock.withLock {
@@ -92,6 +145,7 @@ extension FUn {
             scanner.monitoredUUIDs.removeAll()
             scanner.monitoredPeripheral = nil
             scanner.scanMode = false
+            nearFieldLinkLoss = false
             presence = false
             signalLostCount = 0
             scanner.handler.stableCount = 0
@@ -116,8 +170,8 @@ extension FUn {
         // 预唤醒观测（阶段 1）：监测广播采样断流缺口，帮助定位休眠期扫描停顿成因
         let lastReceive: Date = lock.withLock {
             lastRealSampleTime = now
-            // 真实采样说明配对仍有效：关闭自动重绑窗口
-            scanner.autoRebindActive = false
+            // 真实采样说明链路已恢复：清除近场断连衰减冻结
+            nearFieldLinkLoss = false
             return lastReceiveTime
         }
         let gap = now.timeIntervalSince(lastReceive)
@@ -132,14 +186,17 @@ extension FUn {
         // 1. 信号处理（纯计算）
         let decision = processSignal(rssi: rssi, source: source, now: now)
 
-        // 调试日志：追踪 effectiveRSSI 计算
-        throttledBleLog("updateMonitored", interval: 1.0, "updateMonitored", [
-            ("rssi", "\(rssi)"),
-            ("effectiveRSSI", String(format: "%.1f", decision.effectiveRSSI)),
-            ("kalman", String(format: "%.1f", decision.kalmanEstimate)),
-            ("source", source == .connected ? "connected" : "scanning"),
-            ("activeMode", "\(isActive)"),
-        ])
+        // 调试日志：追踪 effectiveRSSI 计算（变化 + ±2dB 死区 + 最小 2s + 30s 心跳）
+        let sourceTag = source == .connected ? "connected" : "scanning"
+        if updateMonitoredLogGate.shouldLog(signature: "\(sourceTag)|\(isActive)", rssi: rssi, now: now) {
+            AppLog.debug(.ble, "updateMonitored", [
+                ("rssi", "\(rssi)"),
+                ("effectiveRSSI", String(format: "%.1f", decision.effectiveRSSI)),
+                ("kalman", String(format: "%.1f", decision.kalmanEstimate)),
+                ("source", sourceTag),
+                ("activeMode", "\(isActive)"),
+            ])
+        }
 
         // 2. 更新 displayRSSI
         updateDisplayRSSI(rssi: rssi)
@@ -151,9 +208,10 @@ extension FUn {
         // 采样时刻 elapsed≈0 与 decision.effectiveRSSI 等价，语义见 FUnLockCoordinator 注释）
         applyLockTimer(rssi: rssi, effectiveRSSI: getEffectiveRSSI())
 
-        // 5. 心跳 + 信号超时（resetSignalTimer 幂等：仅首次创建，采样到达时仅刷新 lastReceiveTime）
+        // 5. 心跳 + 信号超时 + UI 信号陈旧计时（每次真实采样顺延陈旧截止时间）
         ensureHeartbeat()
         resetSignalTimer()
+        resetSignalStaleTimer()
     }
 
     private func processSignal(rssi: Int, source: SignalSource, now: Date) -> SignalDecision {
@@ -248,14 +306,17 @@ extension FUn {
             // 锁内直访裸存储：FUn.monitoredUUID computed 自带锁，UnfairLock 不可重入
             (scanner.monitoredUUID != nil, presence, scanner.monitoredUUIDs.count)
         }
-        throttledBleLog("checkProximity", interval: 1.0, "checkProximity", [
-            ("rssi", "\(rssi)"),
-            ("effectiveRSSI", String(format: "%.1f", effectiveRSSI)),
-            ("threshold", "\(decision.unlockThreshold)"),
-            ("monitored", "\(debugInfo.isMonitored)"),
-            ("presence", "\(debugInfo.presence)"),
-            ("uuidCount", "\(debugInfo.uuidCount)"),
-        ])
+        let proximitySig = "\(debugInfo.isMonitored)|\(debugInfo.presence)|\(debugInfo.uuidCount)|\(decision.unlockThreshold)"
+        if checkProximityLogGate.shouldLog(signature: proximitySig, rssi: rssi) {
+            AppLog.debug(.ble, "checkProximity", [
+                ("rssi", "\(rssi)"),
+                ("effectiveRSSI", String(format: "%.1f", effectiveRSSI)),
+                ("threshold", "\(decision.unlockThreshold)"),
+                ("monitored", "\(debugInfo.isMonitored)"),
+                ("presence", "\(debugInfo.presence)"),
+                ("uuidCount", "\(debugInfo.uuidCount)"),
+            ])
+        }
 
         let dispRSSI: Double = lock.withLock {
             let disp = displayRSSI

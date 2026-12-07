@@ -877,12 +877,103 @@ class OrchestratorGatesTests: XCTestCase {
     func testIsDeviceSignalAliveExpiresAfter15SecondsWithoutActiveConnection() {
         let fun = FUn()
         let t0 = Date(timeIntervalSince1970: 5000)
-        fun.lock.withLock { fun.lastReceiveTime = t0 }
+        XCTAssertFalse(fun.isDeviceSignalAlive(now: t0),
+                       "尚未收到任何真实 BLE 采样时不应视为活跃")
 
+        fun.lock.withLock {
+            fun.lastRealSampleTime = t0
+            fun.lastReceiveTime = t0
+        }
         XCTAssertTrue(fun.isDeviceSignalAlive(now: t0.addingTimeInterval(10)),
-                      "15s 内收到过信号应视为活跃")
+                      "15s 内收到过真实采样应视为活跃")
         XCTAssertFalse(fun.isDeviceSignalAlive(now: t0.addingTimeInterval(16)),
-                       "超过 15s 无信号应视为不活跃")
+                       "超过 15s 无真实采样应视为不活跃")
+
+        // lockOnIdle 仅刷新 lastReceiveTime，不得伪造信号活跃
+        fun.lock.withLock {
+            fun.lastReceiveTime = t0.addingTimeInterval(15)
+        }
+        XCTAssertFalse(fun.isDeviceSignalAlive(now: t0.addingTimeInterval(16)),
+                       "仅 lastReceiveTime 被 lockOnIdle 刷新时，isDeviceSignalAlive 仍须返回 false")
+    }
+
+    func testSignalStaleIntervalAdaptsToSlowPoll() {
+        XCTAssertEqual(FUn.signalStaleInterval(forPollInterval: 0.5), 15.0)
+        XCTAssertEqual(FUn.signalStaleInterval(forPollInterval: 2.0), 15.0)
+        XCTAssertEqual(FUn.signalStaleInterval(forPollInterval: 8.0), 18.0)
+    }
+
+    func testSignalStaleClearsUIWithoutTouchingPresenceOrEffectiveRSSI() async {
+        @MainActor
+        final class RecordingDelegate: FUnDelegate {
+            var rssiEvents: [(rssi: Int?, active: Bool)] = []
+            func newDevice(device: DeviceSnapshot) {}
+            func updateDevice(device: DeviceSnapshot) {}
+            func removeDevice(device: DeviceSnapshot) {}
+            func updateRSSI(rssi: Int?, active: Bool) { rssiEvents.append((rssi, active)) }
+            func updatePresence(presence: Bool, reason: String) {}
+            func bluetoothPowerWarn() {}
+            func onDeviceApproached() {}
+        }
+
+        let fun = FUn()
+        let delegate = RecordingDelegate()
+        fun.delegate = delegate
+        let monitored = UUID()
+        let staleTime = Date().addingTimeInterval(-30)
+        fun.lock.withLock {
+            fun.scanner.monitoredUUID = monitored
+            fun.scanner.monitoredUUIDs = [monitored]
+            fun.presence = true
+            fun.effectiveRSSI = -62.0
+            fun.displayRSSI = -62.0
+            fun.lastRealSampleTime = staleTime
+            // 模拟 lockOnIdle 已刷新 lastReceiveTime
+            fun.lastReceiveTime = Date()
+        }
+
+        fun.handleSignalStaleTick()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertEqual(delegate.rssiEvents.count, 1, "signalStale 到期应主动通知 UI 清空 RSSI")
+        XCTAssertNil(delegate.rssiEvents.last?.rssi)
+        XCTAssertEqual(delegate.rssiEvents.last?.active, false)
+        let snapshot = fun.signalSnapshot()
+        XCTAssertTrue(snapshot.presence, "signalStale 不得清除 presence 或触发锁屏")
+        XCTAssertEqual(snapshot.effectiveRSSI, -62.0, accuracy: 0.01, "signalStale 不得篡改 effectiveRSSI")
+
+        // 恢复同数值真实采样：throttler 已复位，必须重新派发给 UI
+        fun.updateMonitoredPeripheral(-62)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNotNil(delegate.rssiEvents.last?.rssi, "陈旧后收到同值真实采样必须重新派发给 UI")
+    }
+
+    func testSignalStaleSkipsWhenFreshRealSampleArrived() async {
+        @MainActor
+        final class RecordingDelegate: FUnDelegate {
+            var rssiEvents: [(rssi: Int?, active: Bool)] = []
+            func newDevice(device: DeviceSnapshot) {}
+            func updateDevice(device: DeviceSnapshot) {}
+            func removeDevice(device: DeviceSnapshot) {}
+            func updateRSSI(rssi: Int?, active: Bool) { rssiEvents.append((rssi, active)) }
+            func updatePresence(presence: Bool, reason: String) {}
+            func bluetoothPowerWarn() {}
+            func onDeviceApproached() {}
+        }
+
+        let fun = FUn()
+        let delegate = RecordingDelegate()
+        fun.delegate = delegate
+        let monitored = UUID()
+        fun.lock.withLock {
+            fun.scanner.monitoredUUID = monitored
+            fun.lastRealSampleTime = Date()
+        }
+
+        fun.handleSignalStaleTick()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertTrue(delegate.rssiEvents.isEmpty, "刚收到真实采样时过期的 signalStale tick 不应清空 UI")
     }
 
     // MARK: - P0：解锁通知延迟复核
@@ -932,5 +1023,181 @@ class OrchestratorGatesTests: XCTestCase {
         manager.onUnlock()
         XCTAssertNil(manager.pendingUpdateAppPath, "解锁后应消费暂存路径")
         XCTAssertEqual(presented, [app], "解锁后应弹出安装确认")
+    }
+
+    // MARK: - P0-1：解锁前置门自愈（锁屏态重启兜底）
+
+    /// 启动早期 CGSession 漏网导致 state.screen 仍为 .unlocked，但真实会话已锁：
+    /// evaluateUnlockPreconditions 应自愈为 .locked(reason: .away) 并放行解锁流水线。
+    func testEvaluateUnlockPreconditionsReconcilesUnlockedStateWhenSessionLocked() {
+        // setUp 默认已注入 CGSSessionScreenIsLocked=1 与 screensaver=false
+        XCTAssertEqual(manager.state.screen, .unlocked, "前置断言：初始屏态为陈旧的 .unlocked")
+
+        let allowed = manager.orchestrator.evaluateUnlockPreconditions(source: "unitTest")
+
+        XCTAssertTrue(allowed, "真实会话已锁定时前置门应自愈并放行")
+        XCTAssertEqual(manager.state.screen, .locked(reason: .away),
+                       "前置门自愈后 state.screen 应修正为 .locked(reason: .away)")
+        XCTAssertEqual(manager.stateMachine.currentState, .unlocking,
+                       "放行后状态机应进入 unlocking 态")
+    }
+
+    // MARK: - P1-2：注入中止显式 reason 与 60s 节流
+
+    /// 亮屏且 AX 权限有效时注入返回 false：应记显式 reason=.screenNotLocked（不再为 nil），
+    /// 且 60 秒窗口内重复中止不刷屏，满 60 秒后恢复记录。
+    func testInjectionAbortRecordsScreenNotLockedAndThrottlesFor60Seconds() async {
+        var clock = Date(timeIntervalSince1970: 1_796_550_000)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fut-abort-throttle-\(UUID().uuidString)")
+        let localLogger = DecisionLogger(testLogDirectory: tmp, nowProvider: { clock })
+        let localManager = FUnManager(fun: FUn(), nowProvider: { clock }, decisionLogger: localLogger)
+        SystemInteractionService.displayPoweredOnProvider = { true }
+        SystemInteractionService.injectPasswordOverride = { _ in false }
+        localManager.orchestrator.axTrustedProvider = { true }
+        defer {
+            localManager.orchestrator.cancelPendingTasks()
+            SystemInteractionService.displayPoweredOnProvider = nil
+            SystemInteractionService.injectPasswordOverride = nil
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        await localManager.orchestrator.performInjectionAndVerify(password: "pw")
+        let first = localLogger.events.filter { $0.category == .unlock && $0.outcome == .skipped }
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(first.last?.reason, .screenNotLocked,
+                       "注入中止必须记录显式 reason=.screenNotLocked，不得为 nil")
+
+        // 30s 后再次中止 → 被 60s 节流拦截
+        clock = clock.addingTimeInterval(30)
+        await localManager.orchestrator.performInjectionAndVerify(password: "pw")
+        let withinWindow = localLogger.events.filter { $0.category == .unlock && $0.reason == .screenNotLocked }
+        XCTAssertEqual(withinWindow.count, 1, "60s 节流窗口内重复注入中止不得刷屏")
+
+        // 满 60s 后再次中止 → 放行记录
+        clock = clock.addingTimeInterval(31)
+        await localManager.orchestrator.performInjectionAndVerify(password: "pw")
+        let afterWindow = localLogger.events.filter { $0.category == .unlock && $0.reason == .screenNotLocked }
+        XCTAssertEqual(afterWindow.count, 2, "超过 60s 后应恢复记录注入中止")
+    }
+
+    // MARK: - P2：stillDisplaySleeping 与 manualLockActive 300s 节流
+
+    func testStillDisplaySleepingThrottledFor300Seconds() {
+        snapshotKeys(["wakeOnProximity", "wakeWithoutUnlocking", "pauseOnWiFi"])
+        ConfigStore.shared.defaults.set(false, forKey: "wakeOnProximity")
+        ConfigStore.shared.defaults.set(false, forKey: "wakeWithoutUnlocking")
+        ConfigStore.shared.defaults.set(false, forKey: "pauseOnWiFi")
+
+        var clock = Date(timeIntervalSince1970: 1_796_560_000)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fut-p2-sleep-\(UUID().uuidString)")
+        let localLogger = DecisionLogger(testLogDirectory: tmp, nowProvider: { clock })
+        localLogger.coalescingWindow = 0
+        let fun = FUn()
+        let localManager = FUnManager(fun: fun, nowProvider: { clock }, decisionLogger: localLogger)
+        defer {
+            localManager.orchestrator.cancelPendingTasks()
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        fun.unlockRSSI = -60
+        fun.lockRSSI = -80
+        fun.presence = true
+        fun.effectiveRSSI = -50.0
+        localManager.lockBufferDuration = 0
+        localManager.onDisplaySleep()
+
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 1)
+
+        // 299s 内重复触发 → 节流拦截
+        clock = clock.addingTimeInterval(299)
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 1,
+                       "300s 窗口内重复 stillDisplaySleeping 应只记录 1 条")
+
+        // 超过 300s → 恢复记录
+        clock = clock.addingTimeInterval(2)
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 2,
+                       "超过 300s 后应再次记录 stillDisplaySleeping")
+    }
+
+    func testManualLockActiveThrottledFor300Seconds() {
+        snapshotKeys(["pauseOnWiFi"])
+        ConfigStore.shared.defaults.set(false, forKey: "pauseOnWiFi")
+
+        var clock = Date(timeIntervalSince1970: 1_796_560_000)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fut-p2-manual-\(UUID().uuidString)")
+        let localLogger = DecisionLogger(testLogDirectory: tmp, nowProvider: { clock })
+        localLogger.coalescingWindow = 0
+        let fun = FUn()
+        let localManager = FUnManager(fun: fun, nowProvider: { clock }, decisionLogger: localLogger)
+        defer {
+            localManager.orchestrator.cancelPendingTasks()
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        fun.unlockRSSI = -60
+        fun.lockRSSI = -80
+        fun.presence = true
+        fun.effectiveRSSI = -50.0
+        localManager.lockBufferDuration = 0
+        localManager.onSystemScreenLocked()
+
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .manualLockActive }.count, 1)
+
+        // 299s 内重复触发 → 节流拦截（原 30s 窗口已提升至 300s）
+        clock = clock.addingTimeInterval(299)
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .manualLockActive }.count, 1,
+                       "300s 窗口内重复 manualLockActive 应只记录 1 条")
+
+        // 超过 300s → 恢复记录
+        clock = clock.addingTimeInterval(2)
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .manualLockActive }.count, 2,
+                       "超过 300s 后应再次记录 manualLockActive")
+    }
+
+    func testDisplaySleepingAndManualLockActiveThrottlesAreIndependent() {
+        snapshotKeys(["wakeOnProximity", "wakeWithoutUnlocking", "pauseOnWiFi"])
+        ConfigStore.shared.defaults.set(false, forKey: "wakeOnProximity")
+        ConfigStore.shared.defaults.set(false, forKey: "wakeWithoutUnlocking")
+        ConfigStore.shared.defaults.set(false, forKey: "pauseOnWiFi")
+
+        var clock = Date(timeIntervalSince1970: 1_796_560_000)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fut-p2-indep-\(UUID().uuidString)")
+        let localLogger = DecisionLogger(testLogDirectory: tmp, nowProvider: { clock })
+        localLogger.coalescingWindow = 0
+        let fun = FUn()
+        let localManager = FUnManager(fun: fun, nowProvider: { clock }, decisionLogger: localLogger)
+        defer {
+            localManager.orchestrator.cancelPendingTasks()
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        fun.unlockRSSI = -60
+        fun.lockRSSI = -80
+        fun.presence = true
+        fun.effectiveRSSI = -50.0
+        localManager.lockBufferDuration = 0
+
+        // 1. 先触发 stillDisplaySleeping
+        localManager.onDisplaySleep()
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 1)
+
+        // 2. 同一时间窗内（10s 后）切入 manualLockActive → 不受 displaySleeping 节流影响，应独立记录 1 条
+        clock = clock.addingTimeInterval(10)
+        localManager.onSystemScreenLocked()
+        localManager.attemptAutoUnlock()
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .manualLockActive }.count, 1,
+                       "manualLockActive 与 displaySleeping 节流应各自独立，同一窗口内各记 1 条")
+        XCTAssertEqual(localLogger.events.filter { $0.reason == .displaySleeping }.count, 1)
     }
 }

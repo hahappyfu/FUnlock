@@ -85,13 +85,15 @@ public enum SignalHysteresisEngine {
     // MARK: - 分层锁定判定（遮挡横盘 / 持续下探 / 深衰落）
 
     /// 浅衰落与深衰落分界（dB）：低于锁定阈值超过该深度视为真实离场。
-    public static let deepFadeDepth = 12.0
+    public static let deepFadeDepth = 10.0
     /// 横盘判定斜率（dBm/s）：slope ≥ 此值视为信号不再持续下探。
     public static let plateauSlopeThreshold = -0.8
     /// 浅衰落横盘时的确认窗（s）：连接存活且信号横盘时按遮挡处理。
-    public static let plateauLockTimeout: TimeInterval = 20.0
+    public static let plateauLockTimeout: TimeInterval = 35.0
     /// 深衰落时的快锁确认窗（s）。
     public static let deepFadeLockTimeout: TimeInterval = 4.0
+    /// 浅衰落（桌前遮挡）的空闲余温保护窗（s）：看文档/思考 3 分钟内浅衰落不误锁，深衰落仍 15s 后快锁。
+    public static let shallowIdleWarmWindow: TimeInterval = 180.0
 
     public enum LockFadeKind: String, Equatable, Sendable {
         case plateau
@@ -124,12 +126,12 @@ public enum SignalHysteresisEngine {
         }
     }
 
-    /// 输入活跃余温：15s 内强保护；15-45s 只保护浅衰落，深衰落仍允许快锁。
+    /// 输入活跃余温：15s 内全保护；15s–shallowIdleWarmWindow（180s）只保护浅衰落，深衰落仍允许快锁。
     public static func shouldSuppressLockForUserActivity(
         idleSeconds: TimeInterval, effectiveRSSI: Double, lockThreshold: Int
     ) -> Bool {
         if idleSeconds < 15.0 { return true }
-        if idleSeconds < 45.0 {
+        if idleSeconds < shallowIdleWarmWindow {
             return Double(lockThreshold) - effectiveRSSI < deepFadeDepth
         }
         return false
@@ -138,6 +140,12 @@ public enum SignalHysteresisEngine {
     /// 断连确认窗：断连前已在弱信号区（低于解锁阈值 5dB）→ 5s 快锁；近场闪断 → 10s 宽限。
     public static func disconnectLockTimeout(preDisconnectRSSI: Double, unlockRSSI: Int) -> TimeInterval {
         preDisconnectRSSI < Double(unlockRSSI) - 5.0 ? 5.0 : 10.0
+    }
+
+    /// 断连时是否应启动快速锁定：只有断连前有效信号已跌破锁定阈值（迟滞离场区）才可作为
+    /// 离场证据。近场强信号下的 BLE 闪断（用户仍在场）不得触发快锁，交给心跳衰减路径。
+    public static func shouldStartDisconnectLock(preDisconnectRSSI: Double, lockThreshold: Int) -> Bool {
+        preDisconnectRSSI < Double(lockThreshold)
     }
 
     /// 方案 A：信号是否处于接近窗口（有效信号进入 [threshold-window, threshold)）

@@ -90,6 +90,51 @@ class PreWakeStaircaseTests: XCTestCase {
                        "平滑值达到唤醒阈值时应触发预备唤醒进入 pending 状态")
     }
 
+    func testOnRSSIUpdatedDoesNotPreWakeWhenManualLockActive() {
+        manager.fun.unlockRSSI = -60
+        manager.fun.lockRSSI = -80
+        manager.onSystemScreenLocked()
+        manager.onDisplaySleep()
+        XCTAssertTrue(manager.state.intent.isManualLockActive)
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        manager.fun.smoothedRSSI(-50, now: t0)
+        XCTAssertGreaterThan(manager.fun.currentSmoothedRSSI, Double(manager.fun.preWakeThreshold))
+
+        manager.onRSSIUpdated(rssi: -50, active: false)
+
+        XCTAssertEqual(manager.state.wake, .idle,
+                       "手动锁屏激活时 onRSSIUpdated 不得触发预备唤醒")
+        XCTAssertFalse(manager.orchestrator.displayWakeRequested,
+                       "手动锁屏激活时 displayWakeRequested 应保持 false")
+        XCTAssertEqual(manager.state.screen, .displaySleeping,
+                       "未触发唤醒时 screen 应保持 displaySleeping")
+    }
+
+    func testOnRSSIUpdatedDoesNotPreWakeWhenSystemSleeping() {
+        manager.fun.unlockRSSI = -60
+        manager.fun.lockRSSI = -80
+        manager.onSystemSleep()
+        manager.onDisplaySleep()
+        XCTAssertEqual(manager.state.system, .sleeping)
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+        XCTAssertFalse(manager.state.intent.isManualLockActive)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        manager.fun.smoothedRSSI(-50, now: t0)
+        XCTAssertGreaterThan(manager.fun.currentSmoothedRSSI, Double(manager.fun.preWakeThreshold))
+
+        manager.onRSSIUpdated(rssi: -50, active: false)
+
+        XCTAssertEqual(manager.state.wake, .idle,
+                       "系统休眠时 onRSSIUpdated 不得触发预备唤醒")
+        XCTAssertFalse(manager.orchestrator.displayWakeRequested,
+                       "系统休眠时 displayWakeRequested 应保持 false")
+        XCTAssertEqual(manager.state.screen, .displaySleeping,
+                       "未触发唤醒时 screen 应保持 displaySleeping")
+    }
+
     // MARK: - onDeviceApproached 阶梯解锁门控
 
     func testOnDeviceApproachedBelowUnlockThresholdNoUnlock() {
@@ -185,6 +230,62 @@ class PreWakeStaircaseTests: XCTestCase {
         } else {
             XCTFail("非 displaySleeping 状态下不应触发预备唤醒，wake 应保持 idle")
         }
+    }
+
+    func testOnDeviceApproachedDoesNotWakeWhenManualLockActive() {
+        manager.fun.unlockRSSI = -60
+        manager.fun.lockRSSI = -80
+        manager.fun.effectiveRSSI = -50.0
+        manager.fun.presence = true
+        manager.onSystemScreenLocked()
+        manager.onDisplaySleep()
+        XCTAssertTrue(manager.state.intent.isManualLockActive)
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+
+        manager.onDeviceApproached()
+
+        XCTAssertEqual(manager.state.wake, .idle,
+                       "手动锁屏激活时 onDeviceApproached 不得触发阶梯/并行唤醒")
+        XCTAssertFalse(manager.orchestrator.displayWakeRequested,
+                       "手动锁屏激活时 displayWakeRequested 应保持 false")
+        XCTAssertEqual(manager.state.screen, .displaySleeping,
+                       "未触发唤醒时 screen 应保持 displaySleeping")
+    }
+
+    /// 复现 2026-12-04 17:43 现场：system == .sleeping 时设备靠近不得拉起 startWakeRetry
+    func testOnDeviceApproachedDoesNotWakeWhenSystemSleeping() {
+        manager.fun.unlockRSSI = -60
+        manager.fun.lockRSSI = -80
+        manager.fun.effectiveRSSI = -50.0
+        manager.fun.presence = true
+        manager.onSystemSleep()
+        manager.onDisplaySleep()
+        XCTAssertEqual(manager.state.system, .sleeping)
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+        XCTAssertFalse(manager.state.intent.isManualLockActive)
+
+        manager.onDeviceApproached()
+
+        XCTAssertEqual(manager.state.wake, .idle,
+                       "系统休眠时 onDeviceApproached 不得触发 startWakeRetry")
+        XCTAssertFalse(manager.orchestrator.displayWakeRequested,
+                       "系统休眠时 displayWakeRequested 应保持 false")
+        XCTAssertEqual(manager.state.screen, .displaySleeping,
+                       "未触发唤醒时 screen 应保持 displaySleeping")
+    }
+
+    func testStartWakeRetryPreservesManualLockReason() {
+        manager.onSystemScreenLocked()
+        manager.onDisplaySleep()
+        XCTAssertTrue(manager.state.intent.isManualLockActive)
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+
+        manager.orchestrator.startWakeRetry()
+
+        XCTAssertEqual(manager.state.wake, .pending,
+                       "startWakeRetry 应置 wake 为 pending")
+        XCTAssertEqual(manager.state.screen, .locked(reason: .manual),
+                       "手动锁意图下 startWakeRetry 必须保留 .locked(reason: .manual)，不得覆盖为 .away")
     }
 
     // MARK: - 阶梯唤醒日志验证
@@ -474,6 +575,55 @@ final class DisplayWakeSessionStateTests: XCTestCase {
         manager.onDisplayWake()
         XCTAssertEqual(manager.state.screen, .unlocked)
     }
+
+    /// Phase 4：手动锁 → 息屏 → 锁定态下亮屏唤醒，必须保留 .locked(reason: .manual)
+    func testDisplayWakeWithManualLockPreservesManualReason() {
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 1] }
+        SystemInteractionService.screensaverRunningProvider = { false }
+        let fun = FUn()
+        fun.presence = false
+        let manager = FUnManager(fun: fun)
+        defer {
+            manager.orchestrator.cancelPendingTasks()
+            SystemInteractionService.sessionDictProvider = nil
+            SystemInteractionService.screensaverRunningProvider = nil
+        }
+
+        manager.onSystemScreenLocked()
+        XCTAssertTrue(manager.state.intent.isManualLockActive)
+        manager.onDisplaySleep()
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+
+        manager.onDisplayWake()
+        XCTAssertEqual(manager.state.screen, .locked(reason: .manual),
+                       "手动锁屏息屏后唤醒，锁定态应保留 .locked(reason: .manual)")
+        XCTAssertTrue(manager.state.intent.isManualLockActive)
+    }
+
+    /// Phase 4 回归：非手动锁（autoLock）+ 锁定会话 + 息屏唤醒，仍恢复 .locked(reason: .away)
+    func testDisplayWakeWithAutoLockRestoresLockedAway() {
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 1] }
+        SystemInteractionService.screensaverRunningProvider = { false }
+        let fun = FUn()
+        fun.presence = false
+        let manager = FUnManager(fun: fun)
+        defer {
+            manager.orchestrator.cancelPendingTasks()
+            SystemInteractionService.sessionDictProvider = nil
+            SystemInteractionService.screensaverRunningProvider = nil
+        }
+
+        manager.isSelfLocking = true
+        manager.onSystemScreenLocked()
+        XCTAssertFalse(manager.state.intent.isManualLockActive)
+        manager.onDisplaySleep()
+        XCTAssertEqual(manager.state.screen, .displaySleeping)
+
+        manager.onDisplayWake()
+        XCTAssertEqual(manager.state.screen, .locked(reason: .away),
+                       "自动锁屏息屏后唤醒，锁定态应恢复 .locked(reason: .away)")
+        XCTAssertFalse(manager.state.intent.isManualLockActive)
+    }
 }
 
 // MARK: - Task 11：唤醒断言释放
@@ -492,5 +642,72 @@ final class WakeAssertionReleaseTests: XCTestCase {
 
         _ = await SystemInteractionService.shared.injectPasswordWithPrelude("pw") { false }
         XCTAssertEqual(released.count, 1, "因注入前奏而唤醒显示器后必须释放 IOPMAssertion")
+    }
+}
+
+// MARK: - P0-1：启动锁屏态四态校准
+
+@MainActor
+final class LaunchScreenStateReconciliationTests: XCTestCase {
+
+    override func tearDown() async throws {
+        SystemInteractionService.sessionDictProvider = nil
+        SystemInteractionService.screensaverRunningProvider = nil
+        SystemInteractionService.displayPoweredOnProvider = nil
+        try await super.tearDown()
+    }
+
+    func testInitialScreenStateLockedAndDisplayOffReturnsDisplaySleeping() {
+        SystemInteractionService.screensaverRunningProvider = { false }
+        SystemInteractionService.displayPoweredOnProvider = { false }
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 1] }
+
+        XCTAssertEqual(SystemInteractionService.shared.initialScreenState(), .displaySleeping)
+
+        let manager = FUnManager(fun: FUn())
+        manager.reconcileScreenStateAtLaunch()
+        XCTAssertEqual(manager.state.screen, .displaySleeping,
+                       "锁屏且熄屏状态下启动应校准为 .displaySleeping")
+    }
+
+    func testInitialScreenStateLockedAndDisplayOnReturnsLockedAway() {
+        SystemInteractionService.screensaverRunningProvider = { false }
+        SystemInteractionService.displayPoweredOnProvider = { true }
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 1] }
+
+        XCTAssertEqual(SystemInteractionService.shared.initialScreenState(), .locked(reason: .away))
+
+        let manager = FUnManager(fun: FUn())
+        manager.reconcileScreenStateAtLaunch()
+        XCTAssertEqual(manager.state.screen, .locked(reason: .away),
+                       "锁屏且亮屏状态下启动应校准为 .locked(reason: .away)")
+    }
+
+    func testInitialScreenStateScreensaverRunningReturnsScreensaver() {
+        SystemInteractionService.screensaverRunningProvider = { true }
+        SystemInteractionService.displayPoweredOnProvider = { false }
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 1] }
+
+        XCTAssertEqual(SystemInteractionService.shared.initialScreenState(), .screensaver,
+                       "屏保优先级最高，应返回 .screensaver")
+
+        let manager = FUnManager(fun: FUn())
+        manager.reconcileScreenStateAtLaunch()
+        XCTAssertEqual(manager.state.screen, .screensaver,
+                       "屏保运行状态下启动应校准为 .screensaver")
+    }
+
+    func testInitialScreenStateUnlockedReturnsUnlockedAndDoesNotOverwrite() {
+        SystemInteractionService.screensaverRunningProvider = { false }
+        SystemInteractionService.displayPoweredOnProvider = { true }
+        SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 0] }
+
+        XCTAssertEqual(SystemInteractionService.shared.initialScreenState(), .unlocked)
+
+        let manager = FUnManager(fun: FUn())
+        manager.state.screen = .locked(reason: .manual)
+        manager.reconcileScreenStateAtLaunch()
+        XCTAssertEqual(manager.state.screen, .locked(reason: .manual),
+                       "真实状态为 .unlocked 时 reconcileScreenStateAtLaunch 不得覆盖既有非解锁状态")
     }
 }

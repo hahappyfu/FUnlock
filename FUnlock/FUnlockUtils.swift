@@ -16,18 +16,60 @@ enum LogRotator {
     /// 默认单文件上限 5MB
     static let defaultMaxBytes: UInt64 = 5 * 1024 * 1024
 
-    /// 若文件大小严格超过 maxBytes：先删旧备份，再把当前文件重命名为 `<filename>.old`，并新建空文件继续写入。
+    private static let archiveDateLock = NSLock()
+    private static let archiveDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmssSSS"
+        return f
+    }()
+
+    private static func archiveTimestampString(from date: Date) -> String {
+        archiveDateLock.lock()
+        defer { archiveDateLock.unlock() }
+        return archiveDateFormatter.string(from: date)
+    }
+
+    /// 若文件大小严格超过 maxBytes：把当前文件重命名为 `<filename>.old`，并新建空文件继续写入。
+    /// - 默认（`keepBackups <= 1 && maxAge == nil`）：覆盖旧 `.old`，保持既有单备份行为。
+    /// - 多档模式（`keepBackups > 1 || maxAge != nil`）：轮转前把既有 `.old` 归档为
+    ///   `<filename>.<yyyyMMdd-HHmmssSSS>.old`（毫秒防撞，冲突时追加序号），再按数量/年龄清理旧档。
     @discardableResult
-    static func rotateIfNeeded(url: URL, maxBytes: UInt64 = LogRotator.defaultMaxBytes) -> Bool {
+    static func rotateIfNeeded(
+        url: URL,
+        maxBytes: UInt64 = LogRotator.defaultMaxBytes,
+        keepBackups: Int = 1,
+        maxAge: TimeInterval? = nil,
+        now: Date = Date()
+    ) -> Bool {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               (attrs[.type] as? FileAttributeType) == .typeRegular,
               let size = attrs[.size] as? UInt64,
               size > maxBytes else { return false }
 
-        let backup = url.deletingLastPathComponent()
-            .appendingPathComponent(url.lastPathComponent + ".old")
-        try? fm.removeItem(at: backup)
+        let dir = url.deletingLastPathComponent()
+        let baseName = url.lastPathComponent
+        let backup = dir.appendingPathComponent(baseName + ".old")
+        let multiArchive = keepBackups > 1 || maxAge != nil
+
+        if fm.fileExists(atPath: backup.path) {
+            if multiArchive {
+                let ts = archiveTimestampString(from: now)
+                var candidate = dir.appendingPathComponent("\(baseName).\(ts).old")
+                var seq = 1
+                while fm.fileExists(atPath: candidate.path) {
+                    candidate = dir.appendingPathComponent("\(baseName).\(ts)-\(seq).old")
+                    seq += 1
+                }
+                if (try? fm.moveItem(at: backup, to: candidate)) == nil {
+                    try? fm.removeItem(at: backup)
+                }
+            } else {
+                try? fm.removeItem(at: backup)
+            }
+        }
+
         do {
             try fm.moveItem(at: url, to: backup)
         } catch {
@@ -35,7 +77,62 @@ enum LogRotator {
             return false
         }
         fm.createFile(atPath: url.path, contents: nil)
+
+        if multiArchive {
+            pruneArchivedBackups(in: dir, baseName: baseName, keepBackups: keepBackups, maxAge: maxAge, now: now)
+        }
         return true
+    }
+
+    /// 清理 `<baseName>.<timestamp>.old` 历史归档（不删 `<baseName>.old` 最新档）：
+    /// 先按 `maxAge` 删过期档，再按 `keepBackups - 1` 删超量最旧档。
+    private static func pruneArchivedBackups(
+        in dir: URL,
+        baseName: String,
+        keepBackups: Int,
+        maxAge: TimeInterval?,
+        now: Date
+    ) {
+        let fm = FileManager.default
+        let prefix = baseName + "."
+        let latestName = baseName + ".old"
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var archives: [(url: URL, mtime: Date)] = items.compactMap { item in
+            let name = item.lastPathComponent
+            guard name != latestName, name.hasPrefix(prefix), name.hasSuffix(".old") else { return nil }
+            let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            return (item, mtime)
+        }
+
+        if let maxAge {
+            var retained: [(url: URL, mtime: Date)] = []
+            for entry in archives {
+                if now.timeIntervalSince(entry.mtime) > maxAge {
+                    try? fm.removeItem(at: entry.url)
+                } else {
+                    retained.append(entry)
+                }
+            }
+            archives = retained
+        }
+
+        // latestBackup(.old) 占 1 份，历史时间戳档最多保留 max(0, keepBackups - 1) 份
+        let maxTimestamped = max(0, keepBackups - 1)
+        if archives.count > maxTimestamped {
+            archives.sort { lhs, rhs in
+                if lhs.mtime != rhs.mtime { return lhs.mtime > rhs.mtime }
+                return lhs.url.lastPathComponent > rhs.url.lastPathComponent
+            }
+            for entry in archives.dropFirst(maxTimestamped) {
+                try? fm.removeItem(at: entry.url)
+            }
+        }
     }
 }
 
@@ -75,14 +172,23 @@ private let timingDateFormatter: DateFormatter = {
     return f
 }()
 
-/// 限流 key：优先提取 `event=<name>`，否则取首个空白前 token。
-/// 用事件名而非完整消息，避免动态 RSSI 等字段让限流失效。
+/// 限流 key：优先提取 `event=<name>`，否则取首个空白前 token；
+/// 若消息含 `level=<n>`，追加 `:<n>`，避免 L1 与 L2 同事件在 1 秒内互相吞日志。
 func timingLogEventKey(_ msg: String) -> String {
+    let base: String
     if let range = msg.range(of: "event=") {
         let token = msg[range.upperBound...].prefix { !$0.isWhitespace }
-        if !token.isEmpty { return String(token) }
+        base = token.isEmpty ? String(msg.prefix { !$0.isWhitespace }) : String(token)
+    } else {
+        base = String(msg.prefix { !$0.isWhitespace })
     }
-    return String(msg.prefix { !$0.isWhitespace })
+    if let levelRange = msg.range(of: "level=") {
+        let level = msg[levelRange.upperBound...].prefix { !$0.isWhitespace }
+        if !level.isEmpty {
+            return "\(base):\(level)"
+        }
+    }
+    return base
 }
 
 /// 时序埋点：按事件名限流（同事件 1 秒最多 1 条），文件 I/O 异步到专用串行队列。

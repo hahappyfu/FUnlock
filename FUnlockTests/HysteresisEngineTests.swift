@@ -179,9 +179,10 @@ final class SignalHysteresisThresholdTests: XCTestCase {
     }
 
     func testTieredLockTimeoutUsesPlateauFallingDeepWindows() {
+        XCTAssertEqual(lockUnlockDelayGap, 15, "穿戴设备默认迟滞带应至少 15 dB 以吸收手腕姿态阴影")
         XCTAssertEqual(
             SignalHysteresisEngine.lockTimeout(effectiveRSSI: -70, lockThreshold: -75, slope: 0, base: 15),
-            20, "浅衰落横盘至少 20s")
+            35, "浅衰落横盘至少 35s")
         XCTAssertEqual(
             SignalHysteresisEngine.lockTimeout(effectiveRSSI: -80, lockThreshold: -75, slope: -2, base: 15),
             10, "持续下探标准窗 10s")
@@ -194,11 +195,13 @@ final class SignalHysteresisThresholdTests: XCTestCase {
         XCTAssertTrue(SignalHysteresisEngine.shouldSuppressLockForUserActivity(
             idleSeconds: 10, effectiveRSSI: -90, lockThreshold: -75), "15s 内任何衰落都保护")
         XCTAssertTrue(SignalHysteresisEngine.shouldSuppressLockForUserActivity(
-            idleSeconds: 20, effectiveRSSI: -80, lockThreshold: -75), "45s 内浅衰落保护")
+            idleSeconds: 20, effectiveRSSI: -80, lockThreshold: -75), "180s 内浅衰落保护")
+        XCTAssertTrue(SignalHysteresisEngine.shouldSuppressLockForUserActivity(
+            idleSeconds: 90, effectiveRSSI: -80, lockThreshold: -75), "90s 看屏静止期浅衰落仍应保护")
         XCTAssertFalse(SignalHysteresisEngine.shouldSuppressLockForUserActivity(
-            idleSeconds: 20, effectiveRSSI: -90, lockThreshold: -75), "45s 内深衰落不保护")
+            idleSeconds: 20, effectiveRSSI: -90, lockThreshold: -75), "15s 后深衰落不保护，确保真实离开快锁")
         XCTAssertFalse(SignalHysteresisEngine.shouldSuppressLockForUserActivity(
-            idleSeconds: 60, effectiveRSSI: -80, lockThreshold: -75), "超过 45s 不再保护")
+            idleSeconds: 185, effectiveRSSI: -80, lockThreshold: -75), "超过 180s 不再保护")
     }
 
     func testDisconnectLockTimeoutUsesWeakFastAndNearFieldGrace() {
@@ -208,5 +211,17 @@ final class SignalHysteresisThresholdTests: XCTestCase {
         XCTAssertEqual(
             SignalHysteresisEngine.disconnectLockTimeout(preDisconnectRSSI: -50, unlockRSSI: -55),
             10, "近场闪断 10s 宽限")
+    }
+
+    func testShouldStartDisconnectLockOnlyWhenAlreadyBelowLockThreshold() {
+        XCTAssertTrue(
+            SignalHysteresisEngine.shouldStartDisconnectLock(preDisconnectRSSI: -70, lockThreshold: -65),
+            "已跌破锁定阈值的断连可作为离场证据")
+        XCTAssertFalse(
+            SignalHysteresisEngine.shouldStartDisconnectLock(preDisconnectRSSI: -55, lockThreshold: -65),
+            "近场强信号断连不得快锁")
+        XCTAssertFalse(
+            SignalHysteresisEngine.shouldStartDisconnectLock(preDisconnectRSSI: -65, lockThreshold: -65),
+            "恰好等于阈值不算离场")
     }
 }

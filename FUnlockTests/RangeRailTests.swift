@@ -69,8 +69,8 @@ final class RangeRailTests: XCTestCase {
     // MARK: - 迟滞联动
 
     func testLinkedLockShiftsWhenNotUserModified() {
-        XCTAssertEqual(RangeRailGeometry.linkedLock(forUnlock: -70, currentLock: -80, userModified: false), -80)
-        XCTAssertEqual(RangeRailGeometry.linkedLock(forUnlock: -60, currentLock: -80, userModified: false), -70)
+        XCTAssertEqual(RangeRailGeometry.linkedLock(forUnlock: -70, currentLock: -80, userModified: false), -85)
+        XCTAssertEqual(RangeRailGeometry.linkedLock(forUnlock: -60, currentLock: -80, userModified: false), -75)
     }
 
     func testLinkedLockClampsAtFloor() {
@@ -98,9 +98,9 @@ final class RangeRailTests: XCTestCase {
         XCTAssertEqual(RangeRailGeometry.hysteresisGap(lock: -60, unlock: -70), 0, "逆序时不得为负")
     }
 
-    func testBufferNarrowBelowTen() {
-        XCTAssertTrue(RangeRailGeometry.isBufferNarrow(lock: -78, unlock: -70), "9 dB 属过窄")
-        XCTAssertFalse(RangeRailGeometry.isBufferNarrow(lock: -80, unlock: -70), "10 dB 为下限，不算过窄")
+    func testBufferNarrowBelowGap() {
+        XCTAssertTrue(RangeRailGeometry.isBufferNarrow(lock: -84, unlock: -70), "14 dB 低于默认 15 dB 迟滞带，属过窄")
+        XCTAssertFalse(RangeRailGeometry.isBufferNarrow(lock: -85, unlock: -70), "15 dB 为下限，不算过窄")
         XCTAssertFalse(RangeRailGeometry.isBufferNarrow(lock: -90, unlock: -70))
     }
 }

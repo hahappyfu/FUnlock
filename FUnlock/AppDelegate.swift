@@ -234,10 +234,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         updateStatusBarIcon()
     }
 
-    @MainActor func autoRebindVerified(uuid: UUID, name: String) {
-        manager.applyAutoRebind(uuid: uuid, name: name)
-    }
-
     @MainActor func updatePresence(presence: Bool, reason: String) {
         // presence 翻转只刷新图标；靠近解锁动作统一由 FUnDelegate.onDeviceApproached 承载——
         // 此处再转调 manager.onDeviceApproached() 会让首次靠近触发两次解锁派发（双包装修复）
@@ -330,14 +326,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     static let pairingExpiredNotificationID = "funlock-pairing-expired"
-    /// 自动重绑宽限期（s）：期间静默尝试，超时仍未恢复才提示用户
-    static let autoRebindGracePeriod: TimeInterval = 60.0
     private var hasNotifiedPairingExpired = false
-    private var rebindArmedAt: Date?
 
     /// 判断是否应当提示用户「设备长期无信号 / 系统蓝牙配对可能已失效」：
     /// 仅在系统清醒、屏幕已解锁、蓝牙开启、已绑定设备且本轮失联尚未提醒过时发送；
-    /// 锁屏态不推送、也不做静默自动重绑，避免陌生设备趁锁屏接管。
+    /// 锁屏态不推送、也不做静默自动重绑，避免陌生设备接管。
     nonisolated static func shouldWarnPairingExpired(
         systemState: SystemPowerState,
         screenState: ScreenState,
@@ -364,17 +357,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             hasMonitoredDevice: hasDevice,
             alreadyNotified: hasNotifiedPairingExpired
         ) else { return }
-
-        // 先静默自动重绑（GATT 型号验证，仅近场 Apple 广播）：宽限期内恢复则不打扰用户
-        if !fun.autoRebindArmed {
-            rebindArmedAt = Date()
-            fun.armAutoRebind()
-            return
-        }
-        if let armedAt = rebindArmedAt,
-           Date().timeIntervalSince(armedAt) < Self.autoRebindGracePeriod {
-            return
-        }
 
         hasNotifiedPairingExpired = true
         let deviceName = manager?.monitoredDeviceName ?? t("default_paired_device")
@@ -645,6 +627,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         ConfigStore.shared.migrateIfNeeded(fromKeys: ConfigStore.legacyKeys)
         restoreSettingsToFUn()
         setupManager()
+        manager.reconcileScreenStateAtLaunch()
         restoreSavedDevice()
         setupStatusBarAndMenu()
         setupNotificationSubscriptions()

@@ -7,6 +7,9 @@ enum DebugLog {
     nonisolated(unsafe) static var testLogDirectory: URL?
     /// 单文件滚动上限（测试可调小）
     nonisolated(unsafe) static var maxFileSize: UInt64 = LogRotator.defaultMaxBytes
+    /// 多档保留策略：最新 `.old` + 历史时间戳档，默认最多 12 份 / 保留 3 天
+    nonisolated(unsafe) static var keepBackups: Int = 12
+    nonisolated(unsafe) static var maxBackupAge: TimeInterval = 3 * 24 * 60 * 60
 
     static var logDirectory: URL {
         if let testDir = testLogDirectory { return testDir }
@@ -35,14 +38,16 @@ enum DebugLog {
         // 入队前捕获路径与阈值，避免后续配置变更影响已排队的写入
         let url = logFileURL
         let maxSize = maxFileSize
+        let backups = keepBackups
+        let maxAge = maxBackupAge
         queue.async {
             let ts = dateFormatter.string(from: Date())
             let line = "[\(ts)] [\(component)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-            // 滚动：在串行队列内执行，天然与写入互斥
-            LogRotator.rotateIfNeeded(url: url, maxBytes: maxSize)
+            // 滚动：在串行队列内执行，天然与写入互斥；仅 DebugLog 启用多档保留
+            LogRotator.rotateIfNeeded(url: url, maxBytes: maxSize, keepBackups: backups, maxAge: maxAge)
 
             if !FileManager.default.fileExists(atPath: url.path) {
                 FileManager.default.createFile(atPath: url.path, contents: nil)

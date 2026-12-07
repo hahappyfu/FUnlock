@@ -57,6 +57,10 @@ final class SystemInteractionService: Sendable {
     nonisolated(unsafe) static var verifyUnlockOverride: (@MainActor (TimeInterval, TimeInterval) async -> UnlockNotification)?
     /// 测试注入：替换按键注入（保留前奏等待/门控），用于取消与安全门控测试，避免真实按键
     nonisolated(unsafe) static var fakeKeyStrokesOverride: ((String, () -> Bool) -> Bool)?
+    /// 测试注入：替换前奏 Shift 按键投递（nil = 调用真实 sendShiftKey）
+    nonisolated(unsafe) static var shiftKeySenderOverride: ((() -> Bool) -> Bool)?
+    /// 测试注入：替换单次 CGEvent tap 注入（用于 L1→L2 降级与安全中止门控测试，避免真实 CGEvent）
+    nonisolated(unsafe) static var cgEventTapInjectOverride: ((CGEventTapLocation, () -> Bool) -> Bool)?
 
     /// 测试注入：告警展示器（nil = 真实 NSAlert）
     nonisolated(unsafe) static var alertPresenterOverride: (@MainActor (DeferredAlertKind) -> Void)?
@@ -124,6 +128,18 @@ final class SystemInteractionService: Sendable {
         guard let dict = currentSessionDict else { return false }
         let cgLocked = dict["CGSSessionScreenIsLocked"] as? Int == 1
         return !cgLocked && !isScreenSaverRunning
+    }
+
+    /// 启动时探测真实屏幕状态（四态优先级）：
+    /// 屏保运行 → `.screensaver`；显示器未通电 → `.displaySleeping`；
+    /// CGSession 明确锁定 → `.locked(reason: .away)`；否则 `.unlocked`。
+    func initialScreenState() -> ScreenState {
+        if isScreenSaverRunning { return .screensaver }
+        if !isDisplayPoweredOn() { return .displaySleeping }
+        if currentSessionDict?["CGSSessionScreenIsLocked"] as? Int == 1 {
+            return .locked(reason: .away)
+        }
+        return .unlocked
     }
 
     private var currentSessionDict: [String: Any]? {
@@ -267,6 +283,13 @@ final class SystemInteractionService: Sendable {
 
     // MARK: - Keyboard Injection
 
+    /// 判断 L1 注入失败后是否应降级到 L2（cghidEventTap）：
+    /// 仅当屏幕仍处于安全锁定态且无物理键盘抢占时，才视为真实 CGEvent tap 失败并降级；
+    /// 安全校验失败或物理按键抢占属于主动中止，不得重复投递密码。
+    static func shouldFallbackToLevel2Keystroke(isSecure: Bool, isPhysicalKeyActive: Bool) -> Bool {
+        isSecure && !isPhysicalKeyActive
+    }
+
     /// Inject password keystrokes via CGEvent. Returns true if at least one event posted.
     /// 使用托管 `SecretUTF16Buffer` 投递密码按键（CGEvent 二级降级：`cgSessionEventTap -> cghidEventTap`）。
     /// 全程不生成 Swift `String`；每批发送前检查屏幕安全性与物理键盘抢占，检测到手打立即中止。
@@ -286,8 +309,12 @@ final class SystemInteractionService: Sendable {
         AppLog.info(.unlock, "keystrokeLevelFailed", [("level", "1"), ("next", "2")])
         timingLog("event=keystrokeLevelFailed level=1")
 
-        guard !isPhysicalKeyActive() else {
-            AppLog.info(.unlock, "keystrokeInjectionAborted", [("reason", "physicalKeyActive")])
+        let stillSecure = isSecureCheck()
+        let physicalActive = isPhysicalKeyActive()
+        guard Self.shouldFallbackToLevel2Keystroke(isSecure: stillSecure, isPhysicalKeyActive: physicalActive) else {
+            AppLog.info(.unlock, "keystrokeInjectionAborted", [
+                ("reason", !stillSecure ? "screenNotSecureAfterLevel1" : "physicalKeyActive"),
+            ])
             return false
         }
         AppLog.info(.unlock, "keystrokeLevelTry", [("level", "2"), ("tap", "cghidEventTap"), ("vk", "0")])
@@ -321,6 +348,9 @@ final class SystemInteractionService: Sendable {
     /// Inject password using CGEvent with specified tap type and virtual key.
     /// Returns true if at least one event posted without preemption.
     private func injectWithCGEvent(_ buffer: SecretUTF16Buffer, tap: CGEventTapLocation, virtualKey: CGKeyCode, isSecureCheck: () -> Bool) -> Bool {
+        if let override = Self.cgEventTapInjectOverride {
+            return override(tap, isSecureCheck)
+        }
         let src = CGEventSource(stateID: .hidSystemState)
         var anyEventPosted = false
 
@@ -455,7 +485,7 @@ final class SystemInteractionService: Sendable {
         }
         guard !Task.isCancelled, !isPhysicalKeyActive() else { return false }
 
-        let shiftSent = sendShiftKey(isSecureCheck: isSecureCheck)
+        let shiftSent = Self.shiftKeySenderOverride?(isSecureCheck) ?? sendShiftKey(isSecureCheck: isSecureCheck)
         var waitedMs = 0
         if shiftSent {
             // 熄屏唤醒最多轮询 2.5s；屏保激活时预留 800ms 等待屏保淡出/密码框聚焦
@@ -515,6 +545,10 @@ final class SystemInteractionService: Sendable {
                 ("screensaverStillRunning", "\(isScreenSaverRunning)")
             ])
         } else {
+            guard isSecureCheck() else {
+                AppLog.info(.unlock, "injectPreludeAborted", [("reason", "shiftFailedScreenNotSecure")])
+                return false
+            }
             AppLog.error(.unlock, "injectPreludeShiftFailed", [("action", "proceedingWithoutDelay")])
         }
 

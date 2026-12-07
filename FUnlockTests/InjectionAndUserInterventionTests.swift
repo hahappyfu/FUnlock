@@ -649,6 +649,89 @@ class DisplaySleepInjectionProtectionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, 0.72,
                                     "屏保持续运行时应等待约 800ms 供密码框淡入聚焦，而非 300ms 抢跑")
     }
+
+    // MARK: - P1-2：L1 安全中止不降级 L2 & 前奏 Shift 安全中止早退
+
+    func testShouldFallbackToLevel2KeystrokePureLogic() {
+        XCTAssertTrue(SystemInteractionService.shouldFallbackToLevel2Keystroke(isSecure: true, isPhysicalKeyActive: false),
+                      "仅屏幕仍安全且无物理按键抢占时才允许降级 L2")
+        XCTAssertFalse(SystemInteractionService.shouldFallbackToLevel2Keystroke(isSecure: false, isPhysicalKeyActive: false),
+                       "安全校验失败不得降级 L2")
+        XCTAssertFalse(SystemInteractionService.shouldFallbackToLevel2Keystroke(isSecure: true, isPhysicalKeyActive: true),
+                       "物理按键抢占不得降级 L2")
+        XCTAssertFalse(SystemInteractionService.shouldFallbackToLevel2Keystroke(isSecure: false, isPhysicalKeyActive: true))
+    }
+
+    func testInjectKeyStrokesSkipsLevel2WhenSecurityCheckFailsAfterLevel1() {
+        var triedTaps: [CGEventTapLocation] = []
+        SystemInteractionService.physicalKeyActiveProvider = { false }
+        SystemInteractionService.cgEventTapInjectOverride = { tap, _ in
+            triedTaps.append(tap)
+            return false
+        }
+        defer {
+            SystemInteractionService.physicalKeyActiveProvider = nil
+            SystemInteractionService.cgEventTapInjectOverride = nil
+        }
+
+        var data = Data("secret".utf8)
+        guard let buffer = SecretUTF16Buffer(utf8Data: &data) else {
+            return XCTFail("SecretUTF16Buffer 创建失败")
+        }
+        defer { buffer.wipe() }
+
+        let posted = SystemInteractionService.shared.injectKeyStrokes(buffer) { false }
+        XCTAssertFalse(posted)
+        XCTAssertEqual(triedTaps, [.cgSessionEventTap],
+                       "L1 因安全校验失败中止后不得继续尝试 L2 cghidEventTap")
+    }
+
+    func testInjectKeyStrokesFallsBackToLevel2OnGenuineTapFailure() {
+        var triedTaps: [CGEventTapLocation] = []
+        SystemInteractionService.physicalKeyActiveProvider = { false }
+        SystemInteractionService.cgEventTapInjectOverride = { tap, _ in
+            triedTaps.append(tap)
+            return tap == .cghidEventTap
+        }
+        defer {
+            SystemInteractionService.physicalKeyActiveProvider = nil
+            SystemInteractionService.cgEventTapInjectOverride = nil
+        }
+
+        var data = Data("secret".utf8)
+        guard let buffer = SecretUTF16Buffer(utf8Data: &data) else {
+            return XCTFail("SecretUTF16Buffer 创建失败")
+        }
+        defer { buffer.wipe() }
+
+        let posted = SystemInteractionService.shared.injectKeyStrokes(buffer) { true }
+        XCTAssertTrue(posted, "L1 真实 tap 失败且屏幕仍安全时，应成功降级 L2")
+        XCTAssertEqual(triedTaps, [.cgSessionEventTap, .cghidEventTap],
+                       "L1 真实失败后应依次尝试 L1 与 L2")
+    }
+
+    func testRunPreludeAbortsWithoutInjectingWhenShiftFailsAndScreenNotSecure() async {
+        var keystrokesCalled = 0
+        SystemInteractionService.displayPoweredOnProvider = { true }
+        SystemInteractionService.screensaverRunningProvider = { false }
+        SystemInteractionService.physicalKeyActiveProvider = { false }
+        SystemInteractionService.shiftKeySenderOverride = { _ in false }
+        SystemInteractionService.fakeKeyStrokesOverride = { _, _ in
+            keystrokesCalled += 1
+            return true
+        }
+        defer {
+            SystemInteractionService.displayPoweredOnProvider = nil
+            SystemInteractionService.screensaverRunningProvider = nil
+            SystemInteractionService.physicalKeyActiveProvider = nil
+            SystemInteractionService.shiftKeySenderOverride = nil
+            SystemInteractionService.fakeKeyStrokesOverride = nil
+        }
+
+        let posted = await SystemInteractionService.shared.injectPasswordWithPrelude("test-password") { false }
+        XCTAssertFalse(posted, "Shift 失败且屏幕已不安全时，前奏应直接中止返回 false")
+        XCTAssertEqual(keystrokesCalled, 0, "前奏安全中止后不得进入密码按键注入阶段")
+    }
 }
 
 // MARK: - Task 5：真实会话锁态与注入安全门控
