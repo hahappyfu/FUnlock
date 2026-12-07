@@ -340,6 +340,10 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                     d.peripheral = peripheral
                     d.rssi = rssi
                     d.advData = advertisementData["kCBAdvDataManufacturerData"] as? Data
+                    let advertisedName = peripheral.name
+                        ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+                    d.wasAdvertisedWithName = !(advertisedName?
+                        .trimmingCharacters(in: .whitespaces).isEmpty ?? true)
                     if let info = leInfo {
                         d.blName = info.name
                         d.macAddr = info.macAddr

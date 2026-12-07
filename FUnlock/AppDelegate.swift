@@ -382,7 +382,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         AppLog.info(.ble, "advertisementStaleWarn")
         let content = UNMutableNotificationContent()
         content.title = "FUnlock"
-        content.body = "Apple Watch 暂时无信号；如果手表就在旁边，请在 FUnlock 中重新选择设备。"
+        content.body = "\(t("mb_signal_lost")) — \(t("select_device"))"
         content.sound = .default
         let req = UNNotificationRequest(
             identifier: Self.advertisementStaleNotificationID,

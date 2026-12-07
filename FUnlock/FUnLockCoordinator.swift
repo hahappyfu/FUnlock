@@ -206,7 +206,12 @@ extension FUn {
                 }
                 return (isStale, shouldNotify)
             }
-            guard shouldClearUI else { return }
+            guard shouldClearUI else {
+                if self.lock.withLock({ self.scanner.monitoredUUID != nil }) {
+                    self.resetSignalStaleTimer()
+                }
+                return
+            }
             self.resetDisplayRSSIDispatchThrottler()
             AppLog.debug(.ble, "signalStale", [("reason", "noRealSample")])
             if shouldNotifyAdvertisementStale {
@@ -217,6 +222,9 @@ extension FUn {
                 if shouldNotifyAdvertisementStale {
                     self?.delegate?.deviceAdvertisementStale()
                 }
+            }
+            if self.lock.withLock({ self.scanner.monitoredUUID != nil }) {
+                self.resetSignalStaleTimer()
             }
         }
     }

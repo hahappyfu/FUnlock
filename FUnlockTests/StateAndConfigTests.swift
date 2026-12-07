@@ -651,7 +651,8 @@ final class DeviceBindingMigrationTests: XCTestCase {
         ConfigStore.shared.defaults.set("old-device", forKey: "device")
         ConfigStore.shared.defaults.set("Old Watch", forKey: "deviceName")
 
-        manager.selectDevice(DeviceSnapshot(uuid: UUID(), name: "Apple Watch", rssi: -40))
+        manager.selectDevice(DeviceSnapshot(
+            uuid: UUID(), name: "Apple Watch", rssi: -40, wasAdvertisedWithName: true))
 
         XCTAssertNotNil(ConfigStore.shared.deviceBinding)
         XCTAssertNil(ConfigStore.shared.string(forKey: "device"))

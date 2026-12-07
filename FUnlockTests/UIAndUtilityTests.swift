@@ -1047,7 +1047,7 @@ final class DeviceBindingSelectionTests: XCTestCase {
         let fun = FUn()
         let manager = FUnManager(fun: fun)
         let id = UUID()
-        let device = DeviceSnapshot(uuid: id, name: "Apple Watch", rssi: -40)
+        let device = DeviceSnapshot(uuid: id, name: "Apple Watch", rssi: -40, wasAdvertisedWithName: true)
         let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
         addTeardownBlock { snapshot.restore() }
 
@@ -1091,9 +1091,16 @@ final class DeviceBindingCandidateTests: XCTestCase {
             uuid: UUID(), name: "Apple Watch Series 7", rssi: -40, model: "Watch6,7")
         XCTAssertFalse(gattWatch.isBindableAdvertisementCandidate)
         XCTAssertTrue(DeviceSnapshot(
-            uuid: UUID(), name: "Apple Watch", rssi: -40).isBindableAdvertisementCandidate)
+            uuid: UUID(), name: "Apple Watch", rssi: -40, wasAdvertisedWithName: true).isBindableAdvertisementCandidate)
         XCTAssertTrue(DeviceSnapshot(
             uuid: UUID(), name: "iPhone", rssi: -40, model: "iPhone16,1").isBindableAdvertisementCandidate)
+    }
+
+    func testGATTFillDoesNotClearAdvertisementSourceMarker() {
+        let device = Device(uuid: UUID())
+        device.wasAdvertisedWithName = true
+        device.model = "Watch6,7"
+        XCTAssertTrue(device.toSnapshot(isMonitored: false).isBindableAdvertisementCandidate)
     }
 
     @MainActor
@@ -1118,7 +1125,8 @@ final class DeviceBindingCandidateTests: XCTestCase {
         manager.rssi = -40
         manager.connected = true
 
-        manager.selectDevice(DeviceSnapshot(uuid: UUID(), name: "Apple Watch", rssi: -40))
+        manager.selectDevice(DeviceSnapshot(
+            uuid: UUID(), name: "Apple Watch", rssi: -40, wasAdvertisedWithName: true))
 
         XCTAssertNil(manager.rssi)
         XCTAssertFalse(manager.connected)
@@ -1184,8 +1192,18 @@ final class DeviceAdvertisementStaleTests: XCTestCase {
             advertisementUUID: UUID(), displayName: "Apple Watch", transport: .advertisementOnly))
         let spy = DelegateSpy()
         fun.delegate = spy
-        fun.lock.withLock { fun.lastRealSampleTime = Date().addingTimeInterval(-200) }
 
+        // 第一次 stale tick 尚未到 15s：不应通知，且必须继续排下一次 stale tick
+        fun.lock.withLock { fun.lastRealSampleTime = Date().addingTimeInterval(-10) }
+        fun.handleSignalStaleTick()
+        let early = expectation(description: "early tick settles")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { early.fulfill() }
+        wait(for: [early], timeout: 1.0)
+        XCTAssertEqual(spy.staleCount, 0, "未到 stale 阈值不应提示")
+        XCTAssertTrue(fun.scheduler.isScheduled(.signalStale), "stale tick 必须自我续排")
+
+        // 连续 stale tick 到超过 180s：只提示一次
+        fun.lock.withLock { fun.lastRealSampleTime = Date().addingTimeInterval(-200) }
         let first = expectation(description: "stale notification")
         spy.onStale = { first.fulfill() }
         fun.handleSignalStaleTick()
