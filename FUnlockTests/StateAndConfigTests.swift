@@ -598,3 +598,63 @@ final class ProfileSentinelAndCalibrationTests: XCTestCase {
         XCTAssertEqual(manager.state.screen, .unlocked, "校准期间设备离开不得锁屏")
     }
 }
+
+// MARK: - Device binding migration
+
+@MainActor
+final class DeviceBindingMigrationTests: XCTestCase {
+
+    func testUnbindClearsNewAndLegacyKeys() {
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        ConfigStore.shared.saveDeviceBinding(DeviceBinding(
+            advertisementUUID: UUID(), displayName: "Apple Watch", transport: .advertisementOnly))
+        ConfigStore.shared.defaults.set("old-device", forKey: "device")
+        ConfigStore.shared.defaults.set("Old Watch", forKey: "deviceName")
+
+        manager.unbindDevice()
+
+        XCTAssertNil(ConfigStore.shared.deviceBinding)
+        XCTAssertNil(ConfigStore.shared.string(forKey: "device"))
+        XCTAssertNil(ConfigStore.shared.string(forKey: "deviceName"))
+    }
+
+    func testLegacyBindingNeedsUserSelection() {
+        XCTAssertTrue(FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: nil, legacyDevice: "old-device"))
+        XCTAssertFalse(FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: nil, legacyDevice: nil))
+        XCTAssertFalse(FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: DeviceBinding(advertisementUUID: UUID(), displayName: "Apple Watch",
+                                         transport: .advertisementOnly),
+            legacyDevice: "old-device"))
+    }
+
+    func testRestoreSavedBindingStartsAdvertisementOnlyMonitoring() {
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        let id = UUID()
+        manager.restoreSavedBinding(DeviceBinding(
+            advertisementUUID: id, displayName: "Apple Watch", transport: .advertisementOnly))
+
+        XCTAssertEqual(fun.monitoredUUID, id)
+        XCTAssertTrue(fun.isAdvertisementOnly)
+        XCTAssertEqual(manager.monitoredDeviceName, "Apple Watch")
+    }
+
+    func testSelectDeviceClearsLegacyKeys() {
+        let manager = FUnManager(fun: FUn())
+        let snapshot = ConfigKeySnapshot(keys: ["deviceBinding", "device", "deviceName"])
+        addTeardownBlock { snapshot.restore() }
+        ConfigStore.shared.defaults.set("old-device", forKey: "device")
+        ConfigStore.shared.defaults.set("Old Watch", forKey: "deviceName")
+
+        manager.selectDevice(DeviceSnapshot(uuid: UUID(), name: "Apple Watch", rssi: -40))
+
+        XCTAssertNotNil(ConfigStore.shared.deviceBinding)
+        XCTAssertNil(ConfigStore.shared.string(forKey: "device"))
+        XCTAssertNil(ConfigStore.shared.string(forKey: "deviceName"))
+    }
+}

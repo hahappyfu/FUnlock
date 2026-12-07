@@ -669,10 +669,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     /// 恢复已保存的绑定设备
     @MainActor private func restoreSavedDevice() {
-        if let str = prefs.string(forKey: "device"), let uuid = UUID(uuidString: str) {
+        if let binding = ConfigStore.shared.deviceBinding {
             manager.updateConnected(false)
-            manager.monitoredDeviceName = prefs.string(forKey: "deviceName") ?? t("default_paired_device")
-            fun.startMonitor(uuid: uuid)
+            manager.restoreSavedBinding(binding)
+        } else if FUnManager.legacyBindingNeedsUserSelection(
+            deviceBinding: nil,
+            legacyDevice: prefs.string(forKey: "device")
+        ) {
+            // 旧 UUID 可能已经是同事的手表；不自动沿用，交给用户重新选择。
+            manager.updateConnected(false)
+            manager.monitoredDeviceName = nil
+            AppLog.info(.ble, "legacyBindingNeedsUserSelection")
         }
     }
 

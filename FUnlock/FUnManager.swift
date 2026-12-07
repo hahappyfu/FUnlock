@@ -586,11 +586,21 @@ final class FUnManager {
     }
 
     private func persistDeviceSelection(_ binding: DeviceBinding) {
+        ConfigStore.shared.saveDeviceBinding(binding)
         fun.startMonitor(binding: binding)
         monitoredDeviceName = binding.displayName
-        prefs.set(binding.advertisementUUID.uuidString, forKey: "device")
-        prefs.set(binding.displayName, forKey: "deviceName")
-        ConfigStore.shared.saveDeviceBinding(binding)
+        // 新 binding 已接管身份；旧 UUID 键不保留，避免旧版本/迁移路径误用。
+        prefs.removeObject(forKey: "device")
+        prefs.removeObject(forKey: "deviceName")
+    }
+
+    func restoreSavedBinding(_ binding: DeviceBinding) {
+        monitoredDeviceName = binding.displayName
+        fun.startMonitor(binding: binding)
+    }
+
+    static func legacyBindingNeedsUserSelection(deviceBinding: DeviceBinding?, legacyDevice: String?) -> Bool {
+        deviceBinding == nil && legacyDevice != nil
     }
 
     func unbindDevice() {
@@ -611,6 +621,7 @@ final class FUnManager {
         monitoredDeviceName = nil
         watchAutoUnlockObserved = false
         l1TimeoutStreak = 0
+        ConfigStore.shared.clearDeviceBinding()
         prefs.removeObject(forKey: "device")
         prefs.removeObject(forKey: "deviceName")
         rssi = nil
