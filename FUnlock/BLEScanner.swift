@@ -386,6 +386,13 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         handler.centralManager(central, didConnect: peripheral)
     }
 
+    func centralManager(_ central: CBCentralManager,
+                        didFailToConnect peripheral: CBPeripheral,
+                        error: Error?)
+    {
+        handler.centralManager(central, didFailToConnect: peripheral, error: error)
+    }
+
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         handler.centralManager(central, didDisconnectPeripheral: peripheral, error: error)
     }

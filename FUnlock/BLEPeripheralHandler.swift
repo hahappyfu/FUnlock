@@ -228,12 +228,14 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
             let isMonitored = peripheral.identifier == scanner.monitoredUUID
                 || peripheral.identifier == connectionUUID
                 || peripheral.identifier == scanner.monitoredPeripheral?.identifier
-            if peripheral.identifier == scanner.monitoredUUID || peripheral.identifier == connectionUUID {
-                scanner.monitoredPeripheral = peripheral
+            if isMonitored {
+                if peripheral.identifier == scanner.monitoredUUID || peripheral.identifier == connectionUUID {
+                    scanner.monitoredPeripheral = peripheral
+                }
+                consecutiveConnectFailures = 0
+                passiveFallbackActive = false
+                lastConnectFailureAt = .distantPast
             }
-            consecutiveConnectFailures = 0
-            passiveFallbackActive = false
-            lastConnectFailureAt = .distantPast
             return (scanner.scanMode, isMonitored && !scanner.passiveMode)
         }
         if shouldDiscover {
