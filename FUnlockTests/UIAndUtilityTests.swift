@@ -321,13 +321,13 @@ class FUnManagerThresholdLinkTests: XCTestCase {
         XCTAssertEqual(fun.lockRSSI, -80)
 
         // 真实触发场景：用户把解锁阈值下调到低于现有 lock（-56 >= -60）→ 违反序关系，
-        // 联动修正到 unlock-10 = -70
+        // 联动修正到 unlock-15 = -75（lockUnlockDelayGap = 15）
         manager.setUnlockRSSI(-55)
         manager.setLockRSSI(-56)  // 合法：-56 < -55
         manager.setUnlockRSSI(-60)
-        XCTAssertEqual(manager.lockRSSI, -70, "lock >= 新 unlock 时应联动到 unlock-10")
-        XCTAssertEqual(fun.lockRSSI, -70)
-        XCTAssertEqual(ConfigStore.shared.defaults.integer(forKey: "lockRSSI"), -70)
+        XCTAssertEqual(manager.lockRSSI, -75, "lock >= 新 unlock 时应联动到 unlock-15")
+        XCTAssertEqual(fun.lockRSSI, -75)
+        XCTAssertEqual(ConfigStore.shared.defaults.integer(forKey: "lockRSSI"), -75)
     }
 
     func testSetUnlockRSSIDisabledDoesNotAdjustLock() {
@@ -594,33 +594,6 @@ final class BLEScannerSignalSanitizeTests: XCTestCase {
                        "未绑定设备时不得过滤")
         XCTAssertFalse(BLEScanner.shouldDropDiscovery(monitoredUUID: bound, isInList: true, scanMode: false),
                        "目标设备永远放行")
-    }
-
-    // MARK: - 自动重绑候选验证（GATT 型号指纹）
-
-    func testIsWatchModelAcceptsWatchIdentifiers() {
-        XCTAssertTrue(BLEScanner.isWatchModel("Watch6,7"))
-        XCTAssertTrue(BLEScanner.isWatchModel("Watch1,1"))
-    }
-
-    func testIsWatchModelRejectsOtherDevices() {
-        XCTAssertFalse(BLEScanner.isWatchModel("iPhone15,3"))
-        XCTAssertFalse(BLEScanner.isWatchModel("MacBookPro15,2"))
-        XCTAssertFalse(BLEScanner.isWatchModel(nil))
-        XCTAssertFalse(BLEScanner.isWatchModel(""))
-    }
-
-    func testAutoRebindCandidateRequiresArmedWatchModelAndDifferentDevice() {
-        let bound = UUID()
-        let candidate = UUID()
-        XCTAssertTrue(BLEScanner.shouldAcceptAutoRebindCandidate(
-            monitoredUUID: bound, candidateId: candidate, model: "Watch6,7", autoRebindActive: true))
-        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
-            monitoredUUID: bound, candidateId: candidate, model: "Watch6,7", autoRebindActive: false))
-        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
-            monitoredUUID: bound, candidateId: candidate, model: "iPhone15,3", autoRebindActive: true))
-        XCTAssertFalse(BLEScanner.shouldAcceptAutoRebindCandidate(
-            monitoredUUID: bound, candidateId: bound, model: "Watch6,7", autoRebindActive: true))
     }
 
     // MARK: - 绑定设备长期无信号（配对失效）检测与安全提示门卫

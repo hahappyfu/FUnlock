@@ -5,7 +5,8 @@ import Foundation
 /// 接近阈值窗口（dBm）：有效信号进入 [threshold-window, threshold) 时启用快速轮询
 public let proximityPollWindow = 15.0
 /// 解锁 → 锁定 联动迟滞（dB）：调解解锁阈值时锁定自动设为 unlockRSSI - lockUnlockDelayGap
-public let lockUnlockDelayGap = 10
+/// 穿戴设备（手腕遮挡/桌面反射）原地即可产生 15–20 dB 静态衰落，迟滞带至少 15 dB
+public let lockUnlockDelayGap = 15
 /// 快速锁屏（s）：信号快速下降时的锁屏超时
 public let fastLockTimeout = 2.5
 /// 判定「快速下降」的斜率阈值（dBm/s），slope ≤ -8 视为快速离开
@@ -163,7 +164,10 @@ public struct SignalPipeline: Equatable, Sendable {
         let iqr = q3 - q1
         // 连续相同读数时 IQR=0：给 2dBm 物理底噪门槛，避免正常量化跳变被误标异常
         let effectiveIQR = max(iqr, 2.0)
-        return abs(rssi - (q1 + q3) / 2.0) > iqrMultiplier * effectiveIQR
+        let center = (q1 + q3) / 2.0
+        // 射频非对称性：近场视距恢复（手腕抬回桌面）可瞬间暴涨 20dB，属于真实在场证据，
+        // 绝不按异常降权；IQR 仅抑制向下尖峰（瞬时多径深坑/干扰）
+        return rssi < center && (center - rssi) > iqrMultiplier * effectiveIQR
     }
 
     private func computeSlopeEWLR(rssis: [Double], timestamps: [Date], now: Date) -> Double {
@@ -200,7 +204,9 @@ public struct SignalPipeline: Equatable, Sendable {
         var q = kalmanQ * dtScale
         kalmanSampleCount += 1
         if kalmanSampleCount > 5 && abs(delta) > kalmanDeadZone {
-            let baseTerm = 1.0 + kalmanAlpha * pow(abs(delta), 1.5)
+            // 非对称收敛：正向视距恢复（delta > 0）加速 Q 让抬手秒恢复；向下阴影跌落保持稳态抗抖
+            let alpha = delta > 0 ? kalmanAlpha * 2.5 : kalmanAlpha
+            let baseTerm = 1.0 + alpha * pow(abs(delta), 1.5)
             // 正负向对称：只有斜率与 delta 同向（真实移动而非噪声尖峰）才加速 Q，
             // 离场方向（delta<0 且 slope<0）同样加速，避免走远时估计严重滞后
             let slopeTerm: Double

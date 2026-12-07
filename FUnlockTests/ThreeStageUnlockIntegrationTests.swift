@@ -158,4 +158,42 @@ final class ThreeStageUnlockIntegrationTests: XCTestCase {
         fun.applyNegativeHint(.networkChanged)
         XCTAssertTrue(fun.scheduler.isScheduled(.activePoll))
     }
+
+    func testNegativeSignalAdapterDeduplicatesAndThrottlesNetworkPathUpdates() {
+        var receivedSources: [NegativeHintSource] = []
+        let adapter = NegativeSignalAdapter { source in
+            receivedSources.append(source)
+        }
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        let wifi = NegativeSignalAdapter.NetworkPathSignature(
+            status: "satisfied", interfaces: ["wifi"], isExpensive: false, isConstrained: false
+        )
+        let wired = NegativeSignalAdapter.NetworkPathSignature(
+            status: "satisfied", interfaces: ["wiredEthernet"], isExpensive: false, isConstrained: false
+        )
+        let unsatisfied = NegativeSignalAdapter.NetworkPathSignature(
+            status: "unsatisfied", interfaces: [], isExpensive: false, isConstrained: false
+        )
+
+        // 首次基准路径不发射
+        adapter.handleNetworkPathSignature(wifi, now: t0)
+        XCTAssertEqual(receivedSources, [])
+
+        // 相同签名重复回调（macOS AWDL/utun 抖动）必须被去重
+        adapter.handleNetworkPathSignature(wifi, now: t0.addingTimeInterval(5))
+        adapter.handleNetworkPathSignature(wifi, now: t0.addingTimeInterval(20))
+        XCTAssertEqual(receivedSources, [], "网络路径签名未变化不得发射 networkChanged")
+
+        // 真实网络变化发射一次
+        adapter.handleNetworkPathSignature(wired, now: t0.addingTimeInterval(25))
+        XCTAssertEqual(receivedSources, [.networkChanged])
+
+        // 10s 冷却期内连续变化被节流
+        adapter.handleNetworkPathSignature(unsatisfied, now: t0.addingTimeInterval(30))
+        XCTAssertEqual(receivedSources, [.networkChanged], "10s 冷却期内不得重复刷屏")
+
+        // 冷却期过后再次真实变化恢复发射
+        adapter.handleNetworkPathSignature(wifi, now: t0.addingTimeInterval(36))
+        XCTAssertEqual(receivedSources, [.networkChanged, .networkChanged])
+    }
 }

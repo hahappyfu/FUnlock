@@ -158,8 +158,7 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
             if peripheral.identifier == scanner.monitoredUUID {
                 scanner.monitoredPeripheral = peripheral
             }
-            // 自动重绑候选也需要发现设备信息服务（读取 GATT 型号做手表身份验证）
-            return (scanner.scanMode || scanner.autoRebindActive, isMonitored && !scanner.passiveMode)
+            return (scanner.scanMode, isMonitored && !scanner.passiveMode)
         }
         if shouldDiscover {
             peripheral.discoverServices([BLEUUIDs.deviceInformation])
@@ -320,20 +319,6 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
                     return true
                 }
                 guard changed else { return }
-                // 自动重绑：GATT 型号以 Watch 开头即确认手表身份（型号是手表专属指纹，
-                // 不依赖此前被判定不可靠的 Apple Nearby Info 字节）
-                let rebindName: String? = lock.withLock {
-                    guard let device = scanner.devices[deviceId],
-                          BLEScanner.shouldAcceptAutoRebindCandidate(
-                              monitoredUUID: scanner.monitoredUUID,
-                              candidateId: deviceId,
-                              model: device.model,
-                              autoRebindActive: scanner.autoRebindActive) else { return nil }
-                    return device.description
-                }
-                if let rebindName {
-                    scanner.host?.scanner(scanner, didVerifyWatchModelFor: deviceId, name: rebindName)
-                }
                 // 闭包只捕获 peripheral.identifier（Sendable），快照在锁内按 id 生成
                 Task { @MainActor [weak self] in
                     guard let self = self, let scanner = self.scanner else { return }

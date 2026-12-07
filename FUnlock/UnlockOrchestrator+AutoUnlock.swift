@@ -102,7 +102,7 @@ extension UnlockOrchestrator {
         // #5: 手动锁屏后不自动解锁（deadline 语义已含 60s/24h 区分，不依赖键是否缺失）
         if m.state.intent.isManualLockActive {
             AppLog.info(.unlock, "unlockSkip", [("reason", "manualLockActive")])
-            recordUnlockThrottled(.manualLockActive)
+            recordUnlockThrottled(.manualLockActive, throttle: 300)
             return
         }
         // 优化 2: 显示器休眠时，唤醒和解锁并行 — 先唤醒，同时启动延迟解锁任务（受 idleSleepLatched 锁存保护）
@@ -142,7 +142,7 @@ extension UnlockOrchestrator {
         }
 
         guard !m.prefs.bool(forKey: "wakeWithoutUnlocking") else { AppLog.info(.unlock, "unlockSkip", [("reason", "wakeWithoutUnlocking")]); timingLog("event=unlockSkip reason=wakeWithoutUnlocking"); recordUnlock(reason: .wakeWithoutUnlocking); return }
-        guard m.state.screen != .displaySleeping else { AppLog.info(.unlock, "unlockSkip", [("reason", "stillDisplaySleeping")]); timingLog("event=unlockSkip reason=stillDisplaySleeping"); recordUnlock(reason: .displaySleeping); return }
+        guard m.state.screen != .displaySleeping else { AppLog.info(.unlock, "unlockSkip", [("reason", "stillDisplaySleeping")]); timingLog("event=unlockSkip reason=stillDisplaySleeping"); recordUnlockThrottled(.displaySleeping, detail: "显示器仍休眠，跳过自动解锁", throttle: 300); return }
 
         // 屏幕已解锁：无需尝试解锁，直接早退，避免每轮 RSSI 轮询走到 guardFetchPassword 刷 screenNotLocked 噪音日志
         // （放在所有 SKIP 决策记录之后，保留 noPresence/unlockDisabled 等低频决策的仪表化语义）
@@ -175,7 +175,10 @@ extension UnlockOrchestrator {
 
     func startWakeRetry() {
         manager.state.wake = .pending
-        manager.state.screen = .locked(reason: .away)
+        let lockReason: ScreenState.LockReason = (manager.state.intent.isManualLockActive || manager.state.screen == .locked(reason: .manual))
+            ? .manual
+            : .away
+        manager.state.screen = .locked(reason: lockReason)
         timingLog("event=startWakeRetryBegin")
 
         wakeTask?.cancel()

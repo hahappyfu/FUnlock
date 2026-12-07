@@ -71,8 +71,9 @@ class FUnlockTests: XCTestCase {
             pipeline.rssiTimestamps.append(t)
         }
         let outlierTime = now.addingTimeInterval(1.0)
-        let decision = pipeline.process(rssi: -30, source: .connected, now: outlierTime)
-        XCTAssertTrue(decision.isAnomalous, "Extreme outlier should be detected")
+        // IQR 仅抑制向下尖峰（多径深坑/瞬时干扰），正向回升属于近场视距恢复不按异常降权
+        let decision = pipeline.process(rssi: -90, source: .connected, now: outlierTime)
+        XCTAssertTrue(decision.isAnomalous, "Extreme downward outlier should be detected")
     }
 
     // MARK: - SignalPipeline: EWLR Slope
@@ -532,6 +533,31 @@ final class SignalPipelineInterruptionTests: XCTestCase {
         let d = p.process(rssi: -66, source: .connected, now: tNext)
         XCTAssertFalse(d.isAnomalous, "平坦窗口下 1dBm 量化跳变不得被误标为异常")
     }
+
+    func testUpwardRecoveryJumpIsNotPenalizedByIQR() {
+        var p = SignalPipeline()
+        let t0 = Date(timeIntervalSince1970: 3000)
+        // 模拟手腕遮挡横盘在 -69 dBm
+        for i in 0..<8 {
+            let t = t0.addingTimeInterval(Double(i))
+            p.latestRSSIs.append(-69)
+            p.rssiTimestamps.append(t)
+            _ = p.process(rssi: -69, source: .connected, now: t)
+        }
+        // 抬手恢复视距：原始信号瞬间回升至 -48 dBm，不应被 IQR 判为异常并砍半增益
+        var lastDecision: SignalDecision?
+        for j in 0..<3 {
+            let t = t0.addingTimeInterval(Double(8 + j))
+            p.latestRSSIs.append(-48)
+            p.rssiTimestamps.append(t)
+            lastDecision = p.process(rssi: -48, source: .connected, now: t)
+            if j == 0 {
+                XCTAssertFalse(lastDecision!.isAnomalous, "正向视距恢复（-69 -> -48）不得被 IQR 判为异常")
+            }
+        }
+        XCTAssertGreaterThan(lastDecision!.effectiveRSSI, -60.0,
+                             "连续 3 次 -48 dBm 强信号回升后，有效信号应快速脱离遮挡区（>-60 dBm）")
+    }
 }
 
 // MARK: - 分层锁屏与断连确认的 Coordinator 集成测试
@@ -549,11 +575,52 @@ final class LockPolicyCoordinatorTests: XCTestCase {
 
         fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
         XCTAssertTrue(fun.scheduler.isScheduled(.lockConfirm), "浅衰落应启动锁确认")
-        XCTAssertEqual(fun.lockTimerDuration, 20, accuracy: 0.001, "横盘浅衰落应使用 20s 确认窗")
+        XCTAssertEqual(fun.lockTimerDuration, 35, accuracy: 0.001, "横盘浅衰落应使用 35s 确认窗")
 
         fun.applyLockTimer(rssi: -90, effectiveRSSI: -90)
         XCTAssertEqual(fun.lockTimerDuration, 4, accuracy: 0.001, "信号加深到深衰落应缩短到 4s")
         fun.scheduler.cancel(.lockConfirm)
+    }
+
+    func testFallingTimerUpgradesToPlateauWhenSignalStabilizes() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -75
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        // 换姿势瞬间的负斜率触发 10s falling 计时器
+        fun.pipeline.smoothedSlope = -2.5
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertEqual(fun.lockTimerDuration, 10, accuracy: 0.001, "初始下探按 10s 计时")
+
+        // 随后信号止跌横盘（仍为浅衰落）：必须允许反向升档到 35s 横盘确认，不得 10s 误锁
+        fun.pipeline.smoothedSlope = 0.0
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertTrue(fun.scheduler.isScheduled(.lockConfirm))
+        XCTAssertEqual(fun.lockTimerDuration, 35, accuracy: 0.001,
+                       "姿态变化止跌横盘后应升级为 35s 横盘确认，修复只缩不延导致的 10s 误锁")
+        fun.scheduler.cancel(.lockConfirm)
+    }
+
+    func testFallingTimerCancelledWhenStabilizesIntoPlateauDuringReadingIdle() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -75
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        // 模拟已启动 falling 计时器后，用户处于看屏静止期（60s < 180s）且信号止跌横盘
+        fun.pipeline.smoothedSlope = -2.5
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 200 })
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertTrue(fun.scheduler.isScheduled(.lockConfirm))
+
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 60 })
+        fun.pipeline.smoothedSlope = 0.0
+        fun.applyLockTimer(rssi: -78, effectiveRSSI: -78)
+        XCTAssertFalse(fun.scheduler.isScheduled(.lockConfirm),
+                       "看屏静止期（60s）浅衰落止跌横盘应取消锁屏倒计时")
     }
 
     func testRecentInputBlocksShallowFadeLock() {
@@ -574,10 +641,36 @@ final class LockPolicyCoordinatorTests: XCTestCase {
         fun.unlockRSSI = -55
         fun.lockRSSI = -75
         fun.presence = true
-        fun.effectiveRSSI = -70
+        fun.effectiveRSSI = -80
         fun.scannerDidDisconnectMonitored(fun.scanner)
         XCTAssertEqual(fun.lockTimerDuration, 5, accuracy: 0.001,
                        "弱信号断连应使用 5s 快锁确认")
         fun.scheduler.cancel(.lockConfirm)
+    }
+
+    func testNearFieldDisconnectDoesNotStartFastLockTimer() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -65
+        fun.presence = true
+        fun.effectiveRSSI = -52
+        fun.scannerDidDisconnectMonitored(fun.scanner)
+        XCTAssertFalse(fun.scheduler.isScheduled(.lockConfirm),
+                       "近场强信号断连（-52，远高于锁定阈值 -65）不得作为离场证据启动快锁")
+    }
+
+    func testNearFieldLinkLossFreezesDecayUntilRealSample() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -65
+        fun.presence = true
+        fun.effectiveRSSI = -52
+        fun.lastReceiveTime = Date().addingTimeInterval(-120)
+        fun.nearFieldLinkLoss = true
+        XCTAssertEqual(fun.getEffectiveRSSI(), -52, accuracy: 0.001,
+                       "近场断连期间有效信号不得合成衰减跌破锁定阈值")
+        fun.nearFieldLinkLoss = false
+        XCTAssertLessThan(fun.getEffectiveRSSI(), -65,
+                          "清除冻结后仍应衰减，保证真实离场由超时链兜底")
     }
 }

@@ -88,7 +88,7 @@ extension EngineReducer {
                 effects.append(.recordDecision(
                     category: .unlock,
                     outcome: .skipped,
-                    reason: nil,
+                    reason: .screenNotLocked,
                     rssi: state.lastRawRSSI,
                     device: state.monitoredDeviceName,
                     screen: state.screen.description,

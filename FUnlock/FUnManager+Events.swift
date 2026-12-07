@@ -36,11 +36,14 @@ extension FUnManager {
             selfWakeStartedAt = nil
         }
         if state.screen == .displaySleeping {
-            // 息屏不等于会话已锁：唤醒后按外部真实锁态恢复，避免永久卡在 .locked
+            // 息屏不等于会话已锁：唤醒后按外部真实锁态恢复，避免永久卡在 .locked；
+            // 已锁定会话按当前 intent 保留手动锁原因，避免把 locked(manual) 覆盖为 locked(away)。
             let systemLocked = SystemInteractionService.shared.isSystemSessionLocked()
-            state.screen = systemLocked ? .locked(reason: .away) : .unlocked
+            let manualLock = state.intent.isManualLockActive
+            state.screen = systemLocked ? .locked(reason: manualLock ? .manual : .away) : .unlocked
             AppLog.info(.sm, "displayWakeSessionState", [
                 ("systemLocked", "\(systemLocked)"),
+                ("manualLock", "\(manualLock)"),
                 ("screen", "\(state.screen)")
             ])
         }
@@ -369,8 +372,10 @@ extension FUnManager {
         // 清除锁屏通知
         SystemInteractionService.shared.clearLockNotification()
 
-        // 阶梯唤醒：平滑信号达到 preWakeThreshold（-60dBm）时唤醒显示器（受 idleSleepLatched 锁存保护）
+        // 阶梯唤醒：平滑信号达到 preWakeThreshold（-60dBm）时唤醒显示器（受手动锁 / 系统休眠 / idleSleepLatched 保护）
         if state.screen == .displaySleeping
+            && !state.intent.isManualLockActive
+            && state.system == .awake
             && !idleSleepLatched
             && prefs.bool(forKey: "wakeOnProximity")
             && !orchestrator.displayWakeRequested
@@ -479,10 +484,12 @@ extension FUnManager {
         StatusProjection.shared.sync(from: self)
         LiveSignalProjection.shared.ingestRSSI(rssi, smoothed: fun.currentSmoothedRSSI, store: nil)
 
-        // 预备唤醒：平滑 RSSI >= preWakeThreshold 时唤醒显示器（不等到解锁阈值，受 idleSleepLatched 保护）
+        // 预备唤醒：平滑 RSSI >= preWakeThreshold 时唤醒显示器（不等到解锁阈值，受手动锁 / 系统休眠 / idleSleepLatched 保护）
         // 门控改读时间归一化 EMA（由 processSignal 单驱动），主线程不持锁直接读 currentSmoothedRSSI
         // rssi 非空守卫：失联派发（nil）不评估门控，避免用冻结 EMA 为已离场的设备误唤醒显示器
         if rssi != nil,
+           !state.intent.isManualLockActive,
+           state.system == .awake,
            !idleSleepLatched,
            !orchestrator.displayWakeRequested,
            state.screen == .displaySleeping,

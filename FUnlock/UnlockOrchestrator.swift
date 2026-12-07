@@ -55,6 +55,8 @@ final class UnlockOrchestrator {
     private(set) var consecutiveUnlockAttempts = 0
     private let maxUnlockAttempts = 3
     private var lastAXRevokedAlertTime: Date = .distantPast
+    /// 辅助功能权限探测（测试可注入，避免依赖宿主进程 TCC 状态）
+    var axTrustedProvider: () -> Bool = { AXIsProcessTrusted() }
 
     // MARK: - 异常解锁频率检测（滑动窗口）
 
@@ -216,7 +218,7 @@ final class UnlockOrchestrator {
         return false
     }
 
-    private func evaluateUnlockPreconditions(source: String) -> Bool {
+    func evaluateUnlockPreconditions(source: String) -> Bool {
         let m = manager
         let sys = SystemInteractionService.shared
         let locked = sys.isScreenLocked(screenState: m.state.screen)
@@ -227,6 +229,12 @@ final class UnlockOrchestrator {
             AppLog.info(.unlock, "unlockSkip", [("reason", "screenNotLocked")])
             recordUnlock(.info, reason: .screenNotLocked, detail: "屏幕已解锁")
             return false
+        }
+        // 启动早期 CGSession 可能暂为 nil 漏网：真实会话已锁但本地屏态仍为 .unlocked 时自愈，
+        // 避免后续注入阶段被 m.state.screen != .unlocked 拦截形成空转。
+        if m.state.screen == .unlocked {
+            m.state.screen = .locked(reason: .away)
+            AppLog.info(.sm, "reconcileLockedSessionAtPrecondition", [("source", source)])
         }
 
         // 状态机门控：通过状态机确认解锁冷却和降级状态
@@ -350,10 +358,10 @@ final class UnlockOrchestrator {
                 // 密码事件从未投递，本次失败与密码是否正确无关，不计入连续失败次数
                 // （2026-10-16 误报根因：熄灭屏幕上的注入口必然失败，累加 3 次即弹出「密码可能已更改」）
                 consecutiveUnlockAttempts = 0
-            } else if AXIsProcessTrusted() {
+            } else if axTrustedProvider() {
                 // 辅助功能权限依然有效：本次失败仅为瞬态竞态（如用户已手动解锁使屏幕脱离锁定态）
                 AppLog.info(.unlock, "injectionAborted", [("reason", "screenStateChangedOrUserUnlocked"), ("axIntact", "true")])
-                recordUnlock(.skipped, reason: nil, detail: "注入中止（用户手动解锁或屏幕已脱离锁定态）")
+                recordUnlockThrottled(.screenNotLocked, detail: "注入中止（用户手动解锁或屏幕已脱离锁定态）", throttle: 60)
             } else {
                 // 辅助功能权限真实被撤销
                 AppLog.error(.unlock, "cgEventPostFail", [("reason", "axRevoked")])
