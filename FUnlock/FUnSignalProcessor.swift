@@ -141,6 +141,7 @@ extension FUn {
     /// 锁内重置解绑状态（unbindDevice 改用它，替代 Manager 无锁覆写）
     func unbindAllState() {
         lock.withLock {
+            scanner.monitoredBinding = nil
             scanner.monitoredUUID = nil
             scanner.monitoredUUIDs.removeAll()
             scanner.monitoredPeripheral = nil

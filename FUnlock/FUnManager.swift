@@ -586,7 +586,7 @@ final class FUnManager {
     }
 
     private func persistDeviceSelection(_ binding: DeviceBinding) {
-        fun.startMonitor(uuid: binding.advertisementUUID)
+        fun.startMonitor(binding: binding)
         monitoredDeviceName = binding.displayName
         prefs.set(binding.advertisementUUID.uuidString, forKey: "device")
         prefs.set(binding.displayName, forKey: "deviceName")

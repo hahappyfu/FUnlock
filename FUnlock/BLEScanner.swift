@@ -45,6 +45,11 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     var scanMode = false
     var monitoredUUID: UUID?
     var monitoredUUIDs: Set<UUID> = []
+    /// 绑定记录：advertisementUUID 是稳定广播主键，connectionUUID 只用于 activePreferred。
+    var monitoredBinding: DeviceBinding?
+    var monitoredConnectionUUID: UUID? {
+        lock.withLock { monitoredBinding?.connectionUUID }
+    }
     var monitoredPeripheral: CBPeripheral?
     /// 是否被动模式：所有访问统一走 lock
     var passiveMode = false
@@ -99,6 +104,18 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         !scanMode && monitoredUUID != nil && !isInList
     }
 
+    /// 广播匹配：advertisementUUID 永远可匹配；connectionUUID 只在主动连接策略下匹配。
+    static func shouldAcceptMonitoredAdvertisement(
+        advertisementUUID: UUID?,
+        connectionUUID: UUID?,
+        transport: DeviceTransportPolicy,
+        candidate: UUID
+    ) -> Bool {
+        guard let advertisementUUID else { return false }
+        if candidate == advertisementUUID { return true }
+        return transport == .activePreferred && candidate == connectionUUID
+    }
+
     // MARK: - 扫描 / 监控生命周期
 
     /// 当前扫描是否需要 AllowDuplicates（调用方必须持锁）。
@@ -106,7 +123,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     /// 未绑定设备或主动轮询健康（readRSSI 驱动）时不需要。
     func computeAllowDuplicatesLocked() -> Bool {
         guard monitoredUUID != nil else { return false }
-        if passiveMode { return true }
+        if passiveMode || monitoredBinding?.transport == .advertisementOnly { return true }
         return !(host?.scheduler.isScheduled(.activePoll) ?? false)
     }
 
