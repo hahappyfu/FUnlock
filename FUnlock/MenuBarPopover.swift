@@ -13,6 +13,8 @@ enum MenuBarAction {
 // MARK: - 视图
 
 struct MenuBarPopoverView: View {
+    static let preferredWidth: CGFloat = 304
+
     var manager: FUnManager
     var fun: FUn
     let onAction: (MenuBarAction) -> Void
@@ -60,7 +62,7 @@ struct MenuBarPopoverView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
         }
-        .frame(width: 304)
+        .frame(width: Self.preferredWidth)
         // 根视图透明：由 NSPopover 原生材质提供背景
         .background(Color.clear)
         .onAppear {

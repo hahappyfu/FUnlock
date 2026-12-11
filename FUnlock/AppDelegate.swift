@@ -735,6 +735,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     // MARK: - 状态栏 Popover
 
+    /// 计算状态栏 Popover 目标尺寸：固定使用 MenuBarPopoverView.preferredWidth，高度按内容 fittingSize 测量（异常小值兜底 360）。
+    @MainActor static func popoverContentSize(for fittingSize: NSSize) -> NSSize {
+        let targetHeight = fittingSize.height > 100 ? fittingSize.height : 360
+        return NSSize(width: MenuBarPopoverView.preferredWidth, height: targetHeight)
+    }
+
     @MainActor @objc func toggleMenuBarPopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
         AppLog.debug(.app, "toggleMenuBarPopover", [("sender", String(describing: sender))])
@@ -744,8 +750,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             syncLiveProjectionVisibility()
         } else {
             let fit = popover.contentViewController?.view.fittingSize ?? .zero
-            let targetHeight = fit.height > 100 ? fit.height : 360
-            popover.contentSize = NSSize(width: 282, height: targetHeight)
+            popover.contentSize = Self.popoverContentSize(for: fit)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             syncLiveProjectionVisibility()
             popover.contentViewController?.view.window?.makeKey()
@@ -772,11 +777,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
               let hosting = popover.contentViewController else { return }
         hosting.view.layoutSubtreeIfNeeded()
         let fit = hosting.view.fittingSize
-        let height = fit.height > 100 ? fit.height : 360
+        let targetSize = Self.popoverContentSize(for: fit)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
             context.allowsImplicitAnimation = true
-            popover.contentSize = NSSize(width: 282, height: height)
+            popover.contentSize = targetSize
         }
     }
 

@@ -15,8 +15,8 @@ final class UATVisualTests: XCTestCase {
 
         // 1. Capture MenuBarPopoverView
         let popoverView = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in })
-            .frame(width: 282)
-        saveView(view: popoverView, size: NSSize(width: 282, height: 380), to: "\(outputDir)/00_menubar_popover.png")
+            .frame(width: MenuBarPopoverView.preferredWidth)
+        saveView(view: popoverView, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380), to: "\(outputDir)/00_menubar_popover.png")
 
         // 2. Capture all 4 tabs of MainWindowView
         let tabs: [(MenuTab, String)] = [
@@ -40,9 +40,74 @@ final class UATVisualTests: XCTestCase {
                  to: "\(outputDir)/05_overview_dark.png", appearance: dark)
 
         let darkPopover = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in })
-            .frame(width: 282)
-        saveView(view: darkPopover, size: NSSize(width: 282, height: 380),
+            .frame(width: MenuBarPopoverView.preferredWidth)
+        saveView(view: darkPopover, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380),
                  to: "\(outputDir)/06_popover_dark.png", appearance: dark)
+    }
+
+    func testMenuBarPopoverWidthConsistentAt304AndPauseChangesHeightOnly() {
+        let snapshot = ConfigKeySnapshot(keys: ["enabled", "pauseMode", "pauseUntil"])
+        defer { snapshot.restore() }
+
+        ConfigStore.shared.set(true, forKey: "enabled")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseMode")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseUntil")
+
+        let fun = FUn()
+        let manager = FUnManager(fun: fun)
+        manager.monitoredDeviceName = "Apple Watch Series 7"
+
+        let hosting = NSHostingController(rootView: MenuBarPopoverView(
+            manager: manager,
+            fun: fun,
+            onAction: { _ in }
+        ))
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 304, height: 380)),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        hosting.view.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        let initialFit = hosting.view.fittingSize
+
+        let expectedWidth = MenuBarPopoverView.preferredWidth
+        XCTAssertEqual(expectedWidth, 304, accuracy: 0.5)
+        XCTAssertEqual(initialFit.width, expectedWidth, accuracy: 0.5, "MenuBarPopoverView 固定宽度应为 304 pt")
+        let initialTarget = AppDelegate.popoverContentSize(for: initialFit)
+        XCTAssertEqual(initialTarget.width, expectedWidth, accuracy: 0.5, "初次显示与 resize 目标宽度必须与视图固定宽度一致为 304 pt")
+        XCTAssertEqual(initialTarget.height, initialFit.height > 100 ? initialFit.height : 360, accuracy: 0.5)
+
+        // 瞬时 fittingSize.width 波动不得改写目标宽度，且过小高度保持 360 兜底
+        let fallbackTarget = AppDelegate.popoverContentSize(for: NSSize(width: 282, height: 80))
+        XCTAssertEqual(fallbackTarget.width, expectedWidth, accuracy: 0.5)
+        XCTAssertEqual(fallbackTarget.height, 360, accuracy: 0.5)
+
+        // 暂停态展开横幅：高度增加，宽度保持 304 pt 不变
+        manager.pauseTemporarily(.hour)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        hosting.view.layoutSubtreeIfNeeded()
+        let pausedFit = hosting.view.fittingSize
+        let pausedTarget = AppDelegate.popoverContentSize(for: pausedFit)
+        XCTAssertEqual(pausedFit.width, expectedWidth, accuracy: 0.5)
+        XCTAssertEqual(pausedTarget.width, expectedWidth, accuracy: 0.5)
+        XCTAssertGreaterThan(pausedFit.height, initialFit.height, "临时暂停横幅出现后高度应增加")
+        XCTAssertEqual(pausedTarget.height, pausedFit.height, accuracy: 0.5)
+
+        // 恢复后高度回落，宽度仍保持 304 pt
+        manager.resumeFromPause()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        hosting.view.layoutSubtreeIfNeeded()
+        let resumedFit = hosting.view.fittingSize
+        let resumedTarget = AppDelegate.popoverContentSize(for: resumedFit)
+        XCTAssertEqual(resumedFit.width, expectedWidth, accuracy: 0.5)
+        XCTAssertEqual(resumedTarget.width, expectedWidth, accuracy: 0.5)
+        XCTAssertLessThan(resumedFit.height, pausedFit.height, "恢复暂停后高度应收回")
     }
 
     private func saveView<V: View>(view: V, size: NSSize, to path: String,
