@@ -26,7 +26,7 @@ enum DebugLog {
         logDirectory.appendingPathComponent("debug.log")
     }
 
-    private static let queue = DispatchQueue(label: "com.funlock.debugLog")
+    private static let queue = DispatchQueue(label: "com.funlock.debugLog", qos: .utility)
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -44,18 +44,32 @@ enum DebugLog {
             let ts = dateFormatter.string(from: Date())
             let line = "[\(ts)] [\(component)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
 
             // 滚动：在串行队列内执行，天然与写入互斥；仅 DebugLog 启用多档保留
             LogRotator.rotateIfNeeded(url: url, maxBytes: maxSize, keepBackups: backups, maxAge: maxAge)
 
             if !FileManager.default.fileExists(atPath: url.path) {
-                FileManager.default.createFile(atPath: url.path, contents: nil)
+                FileManager.default.createFile(
+                    atPath: url.path,
+                    contents: nil,
+                    attributes: [.posixPermissions: 0o600]
+                )
             }
             if let handle = try? FileHandle(forWritingTo: url) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                handle.closeFile()
+                // 用 Swift throwing API：ObjC 异常（磁盘满/句柄失效）不再可能崩溃进程
+                do {
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                }
             }
         }
     }

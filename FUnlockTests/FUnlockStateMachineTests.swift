@@ -179,6 +179,16 @@ class FUnlockStateMachineTests: XCTestCase {
         XCTAssertEqual(sm.consecutiveFailures, 0, "resetToActive 应清零失败次数")
     }
 
+    func testResetToActiveWithoutClearingFailuresKeepsDegraded() {
+        sm.handleUnlockFailure()
+        sm.handleUnlockFailure()
+        sm.handleUnlockFailure()
+        XCTAssertEqual(sm.currentState, .degraded)
+        sm.resetToActive(clearFailures: false)
+        XCTAssertEqual(sm.currentState, .degraded, "不清失败计数时不得将 degraded 恢复为 active")
+        XCTAssertEqual(sm.consecutiveFailures, 3)
+    }
+
     // MARK: - canAttemptUnlock 综合场景
 
     func testCanAttemptUnlockBlockedByDegraded() {
@@ -398,7 +408,7 @@ final class AttemptUnlockFailureBudgetTests: XCTestCase {
     }
 
     /// 构造「状态已回 active、失败计数保留 3」的唯一公共路径：
-    /// 3 次失败进入 degraded 后 resetToActive(clearFailures: false)。
+    /// 3 次失败进入 degraded 后 forceActivePreservingFailures()。
     private func makeExhaustedStateMachine(box: TimeBox) -> FUnlockStateMachine {
         let sm = FUnlockStateMachine(nowProvider: { box.now })
         XCTAssertTrue(sm.attemptUnlock(), "t0: 首次解锁应成功")          // active→unlocking
@@ -409,7 +419,7 @@ final class AttemptUnlockFailureBudgetTests: XCTestCase {
         box.now = box.now.addingTimeInterval(11)
         XCTAssertTrue(sm.attemptUnlock())                               // 第 3 次尝试
         sm.handleUnlockFailure()                                        // failures=3 → degraded
-        sm.resetToActive(clearFailures: false)                          // active，保留 failures=3 与失败冷却
+        sm.forceActivePreservingFailures()                              // active，保留 failures=3 与失败冷却
         return sm
     }
 

@@ -246,6 +246,7 @@
 "diagnostics_empty" = "No decision records yet";
 "diagnostics_empty_hint" = "Unlock and lock events are recorded here automatically.";
 "diagnostics_clear" = "Clear Records";
+"diagnostics_clear_confirm" = "All decision records will be permanently deleted. This cannot be undone.";
 "reason_no_presence" = "Device not in range";
 "reason_signal_below_threshold" = "Signal below unlock threshold";
 "reason_unlock_cooldown" = "Unlock cooldown active";
@@ -302,6 +303,8 @@
 "blocked" = "Blocked";
 "info" = "Info";
 "stats_chart_signal" = "Signal";
+"stop_search" = "Stop Searching";
+"settings_section_shortcuts" = "Shortcuts";
 "stats_chart_slope" = "Slope";
 "sidebar_toggle" = "Show or Hide Sidebar";
 "diagnostics_today" = "Today";
@@ -339,7 +342,7 @@
 "settings_export_filename" = "FUnlock-settings.json";
 "settings_export_done" = "All settings exported";
 "settings_import_all_confirm" = "Import will replace all current settings";
-"settings_import_all_confirm_desc" = "Values in the file overwrite existing ones; old settings not in the file are removed. Some options require a restart to take effect. Continue?";
+"settings_import_all_confirm_desc" = "Values in the file overwrite existing ones; old settings not in the file are removed. This also replaces the bound device, trusted Wi-Fi networks and notification settings. Some options require a restart to take effect. Continue?";
 "settings_import_done" = "Imported %d settings; some options need a restart";
 "settings_import_failed" = "Import failed: invalid file format";
 "wake_advance" = "Wake Advance";
@@ -461,3 +464,38 @@
 "shortcut_not_found" = "Shortcut not found";
 "shortcut_hint" = "Runs /usr/bin/shortcuts in the background with a 10-second timeout. Names must match exactly.";
 "pairing_expired_warn" = "No signal from \"%@\" for a while. If it is nearby, macOS Bluetooth pairing may have expired—please re-pair it in System Bluetooth Settings first, then click to re-select it in FUnlock.";
+
+// Updates & Diagnostics (2026-12-13 Audit Remediation)
+"update_ready_title" = "Update Ready to Install";
+"update_ready_info" = "A new version has been downloaded. Quit FUnlock, verify its developer signature, and install now?";
+"update_install_now" = "Install & Relaunch";
+"update_err_script_creation" = "Failed to create update installer script.";
+"update_err_script_launch" = "Failed to launch update installer script.";
+"update_err_signature_invalid" = "Signature verification failed for the downloaded app.";
+"update_err_team_mismatch" = "Developer identity check failed for the downloaded app.";
+"update_err_target_not_writable" = "FUnlock is running from a read-only or translocated location and cannot self-update automatically.";
+"update_err_invalid_version" = "Invalid release version format.";
+"update_err_http_status" = "Download failed with HTTP %d.";
+"update_err_archive_too_large" = "Update package size is invalid or exceeds the limit.";
+"update_err_unzip_failed" = "Failed to extract update archive.";
+"update_err_bundle_mismatch" = "Bundle identifier mismatch.";
+"update_err_version_downgrade" = "Downloaded version is not newer than the current version.";
+"update_err_app_not_found" = "FUnlock.app was not found in the archive.";
+
+// MARK: - Status & Charts (audit remediation)
+"status_disabled" = "Disabled";
+"calibration_samples_format" = "Collected %d samples";
+"chart_time" = "Time";
+"chart_raw_rssi" = "Raw RSSI";
+"chart_kalman" = "Kalman";
+"chart_effective" = "Effective";
+"chart_slope" = "Slope";
+"chart_series_type" = "Series";
+"chart_baseline" = "Baseline";
+"chart_event" = "Event";
+"chart_zero_line" = "Zero";
+"chart_rise_threshold" = "Rise Threshold";
+"chart_drop_threshold" = "Drop Threshold";
+"chart_slope_direction" = "Direction";
+"chart_rising" = "Rising";
+"chart_falling" = "Falling";

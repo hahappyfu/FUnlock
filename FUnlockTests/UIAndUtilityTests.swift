@@ -546,13 +546,14 @@ final class LEDeviceSQLiteTests: XCTestCase {
 
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
-        defer { sqlite3_close(db) }
+        defer { if let db { sqlite3_close(db) } }
         var errMsg: UnsafeMutablePointer<CChar>?
         sqlite3_exec(db, "CREATE TABLE PairedDevices (Uuid TEXT, Name TEXT, Address TEXT, ResolvedAddress TEXT)", nil, nil, &errMsg)
         sqlite3_exec(db, "INSERT INTO PairedDevices VALUES ('9110EB8B-C17C-44A5-9B18-D092B0CD9E00', '傅苹果的Watch', 'Public AA:BB:CC:DD:EE:FF', 'Random 11:22:33:44:55:66')", nil, nil, &errMsg)
         sqlite3_exec(db, "INSERT INTO PairedDevices VALUES ('00000000-0000-0000-0000-000000000000', 'Other', 'Public ZZ:ZZ:ZZ:ZZ:ZZ:ZZ', NULL)", nil, nil, &errMsg)
         if let errMsg { sqlite3_free(errMsg) }
         sqlite3_close(db)
+        db = nil
 
         // 动态拼接 UUID（确保绑定走 TRANSIENT 而非常量字符串静态生命周期）
         let uuid = String("9110EB8B-C17C-44A5-9B18-D0" + "92B0CD9E00")
@@ -1010,6 +1011,18 @@ final class ProfileAutoSwitcherTests: XCTestCase {
                        "离开暂停 SSID 后应恢复原暂停键")
     }
 
+    func testNilSSIDClearsLastSSIDAndReleasesNetworkPause() {
+        switcher.handleSSIDChange("Office")
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "pauseOnWiFi"))
+        switcher.handleSSIDChange(nil)
+        XCTAssertFalse(ConfigStore.shared.bool(forKey: "pauseOnWiFi"),
+                       "断网/无 SSID 必须释放网络自动暂停，防止粘滞")
+        XCTAssertEqual(ConfigStore.shared.string(forKey: "pauseOnWiFiSSID"), "")
+        // lastSSID 已清空：重新连回同一 SSID 应重新按绑定生效
+        switcher.handleSSIDChange("Office")
+        XCTAssertTrue(ConfigStore.shared.bool(forKey: "pauseOnWiFi"))
+    }
+
     func testManualSelectionHoldsUntilSSIDChanges() {
         switcher.handleSSIDChange("Home-5G")
         XCTAssertEqual(ProfileManager.shared.activeProfileID, "home")
@@ -1232,5 +1245,35 @@ final class DeviceAdvertisementStaleTests: XCTestCase {
         fun.handleSignalStaleTick()
         wait(for: [second], timeout: 2.0)
         XCTAssertEqual(spy.staleCount, 2, "真实样本后再次失联可再次提示")
+    }
+}
+
+// MARK: - 审计回归：本地化回退与设备图标
+final class LocalizationAndDeviceIconRegressionTests: XCTestCase {
+    func testTranslationNeverReturnsRawKeyForKnownBaseKey() {
+        let raw = NSLocalizedString("ok", comment: "")
+        guard let path = Bundle.main.path(forResource: "Base", ofType: "lproj"),
+              let baseBundle = Bundle(path: path) else {
+            return XCTFail("测试宿主缺少 Base.lproj")
+        }
+        let baseValue = baseBundle.localizedString(forKey: "ok", value: "ok", table: nil)
+        XCTAssertNotEqual(baseValue, "ok")
+        // 当前语言有译文时用译文；缺失时 t() 必须回退 Base 而非裸 key
+        let expected = raw == "ok" ? baseValue : raw
+        XCTAssertEqual(t("ok"), expected)
+        XCTAssertEqual(t("__definitely_missing_key__"), "__definitely_missing_key__")
+    }
+
+    func testDeviceIconNameIsCaseInsensitiveAndWatchBeatsMac() {
+        XCTAssertEqual(deviceIconName(for: "Apple Watch Series 7"), "applewatch")
+        XCTAssertEqual(deviceIconName(for: "APPLE WATCH"), "applewatch")
+        XCTAssertEqual(deviceIconName(for: "Mac-compatible Watch"), "applewatch",
+                       "同时含 Watch/Mac 时必须优先 Watch")
+        XCTAssertEqual(deviceIconName(for: "MacBook Pro"), "laptopcomputer")
+        XCTAssertEqual(deviceIconName(for: "AirPods Pro"), "airpods")
+        XCTAssertEqual(deviceIconName(for: "iPhone 15"), "iphone")
+        XCTAssertEqual(deviceIconName(for: "iPad Air"), "ipad")
+        XCTAssertEqual(deviceIconName(for: "No Device"), "questionmark.circle")
+        XCTAssertEqual(deviceIconName(for: nil), "questionmark.circle")
     }
 }

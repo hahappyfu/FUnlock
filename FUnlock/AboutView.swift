@@ -1,13 +1,18 @@
 import SwiftUI
+import FUnlockUI
 
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        SheetScaffold(title: t("about_funlock")) { dismiss() } content: {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
-                FUnlockCard(padding: FUnlockTheme.Space.lg, cornerRadius: FUnlockTheme.Radius.lg) {
-                    VStack(spacing: FUnlockTheme.Space.xs) {
+        ModalSheetScaffold(
+            title: t("about_funlock"),
+            closeAccessibilityLabel: t("sheet_close"),
+            onClose: { dismiss() }
+        ) {
+            Form {
+                Section {
+                    VStack(spacing: FUnlockDesign.Space.xs) {
                         Image(nsImage: NSApp.applicationIconImage ?? NSImage())
                             .resizable()
                             .frame(width: 64, height: 64)
@@ -18,29 +23,38 @@ struct AboutView: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, FUnlockDesign.Space.xs)
                 }
 
-                FUnlockCard(padding: FUnlockTheme.Space.xs, cornerRadius: FUnlockTheme.Radius.lg) {
-                    VStack(spacing: 2) {
-                        ControlRow(icon: "globe", title: t("about_visit_homepage")) {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock")!)
-                        }
-                        ControlRow(icon: "arrow.down.circle", title: t("about_check_releases")) {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock/releases")!)
-                        }
-                        ControlRow(icon: "arrow.clockwise", title: t("menu_check_update")) {
-                            // 复用 AppDelegate 既有手动检查逻辑（发现更新后自动进入下载）
-                            (NSApp.delegate as? AppDelegate)?.checkForUpdates()
-                        }
+                Section {
+                    Button {
+                        NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock")!)
+                    } label: {
+                        Label(t("about_visit_homepage"), systemImage: "globe")
                     }
-                }
+                    .buttonStyle(.borderless)
 
-                SheetFooter {
-                    Button(t("done")) { dismiss() }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
+                    Button {
+                        NSWorkspace.shared.open(URL(string: "https://github.com/hahappyfu/FUnlock/releases")!)
+                    } label: {
+                        Label(t("about_check_releases"), systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderless)
+
+                    Button {
+                        // 复用 AppDelegate 既有手动检查逻辑（发现更新后自动进入下载）
+                        (NSApp.delegate as? AppDelegate)?.checkForUpdates()
+                    } label: {
+                        Label(t("menu_check_update"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
+            .formStyle(.grouped)
+        } footer: {
+            Button(t("done")) { dismiss() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
         }
         .frame(width: 360, height: 420)
     }

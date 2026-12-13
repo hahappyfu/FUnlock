@@ -12,6 +12,7 @@ final class ScriptRunner: @unchecked Sendable {
     private var nowProvider: () -> Date
     private var lastLogTime: [String: Date] = [:]
     private let lock = NSLock()
+    private let execQueue = DispatchQueue(label: "com.funlock.scriptrunner.exec", qos: .utility)
 
     /// 测试覆盖：非 nil 时写该目录下的 events.log，避免污染真实日志
     var testLogDirectory: URL?
@@ -70,34 +71,41 @@ final class ScriptRunner: @unchecked Sendable {
     func buildEventLine(_ event: String, rssi: Int?, extraFields: [String: String]) -> String {
         let rssiStr = rssi.map { String($0) } ?? "N/A"
         let ts = makeFormatter("yyyy-MM-dd HH:mm:ss.SSS").string(from: now)
-        var line = "\(ts) | \(event) | RSSI: \(rssiStr)"
+        let safeEvent = Self.sanitizeLogValue(event)
+        var line = "\(ts) | \(safeEvent) | RSSI: \(rssiStr)"
         let sorted = extraFields.sorted { $0.key < $1.key }
         for (key, value) in sorted {
-            line += " | \(key)=\(value)"
+            line += " | \(Self.sanitizeLogValue(key))=\(Self.sanitizeLogValue(value))"
         }
         return line + "\n"
     }
 
+    private static func sanitizeLogValue(_ value: String) -> String {
+        String(value.replacingOccurrences(of: "[\r\n\u{0000}-\u{001f}]", with: " ", options: .regularExpression).prefix(4096))
+    }
+
     private func writeLine(_ line: String) {
+        guard let logFile = eventsLogURL else { return }
+        let fileSizeLimit = maxFileSize
         lock.lock()
         defer { lock.unlock() }
-
-        guard let logFile = eventsLogURL else { return }
-        try? FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        // 滚动：在锁内执行，保证轮转与写入互斥
-        LogRotator.rotateIfNeeded(url: logFile, maxBytes: maxFileSize)
-
-        if let data = line.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: logFile.path) {
-                if let handle = try? FileHandle(forWritingTo: logFile) {
-                    handle.seekToEndOfFile()
-                    handle.write(data)
-                    handle.closeFile()
-                }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        LogRotator.rotateIfNeeded(url: logFile, maxBytes: fileSizeLimit)
+        guard let data = line.data(using: .utf8) else { return }
+        do {
+            if fm.fileExists(atPath: logFile.path) {
+                let handle = try FileHandle(forWritingTo: logFile)
+                defer { try? handle.close() }
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: data)
             } else {
-                try? data.write(to: logFile)
+                try data.write(to: logFile, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFile.path)
             }
+        } catch {
+            AppLog.error(.app, "eventsLogWriteFailed", [("error", error.localizedDescription)])
         }
     }
 
@@ -111,22 +119,50 @@ final class ScriptRunner: @unchecked Sendable {
 
     // MARK: - User Script Execution
 
-    /// Run the user's ~/Library/Application Scripts/FUnlock/event script with context args
+    /// 安全校验用户脚本：必须为普通文件（非符号链接）、当前用户属主、无组/全局写权限，且可执行。
+    static func isSafeUserScript(at url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+        let ownedByCurrentUser = st.st_uid == getuid()
+        let noGroupOrWorldWrite = (st.st_mode & (S_IWGRP | S_IWOTH)) == 0
+        let userExecutable = (st.st_mode & S_IXUSR) != 0
+        return isRegular && ownedByCurrentUser && noGroupOrWorldWrite && userExecutable
+    }
+
+    /// Run the user's ~/Library/Application Scripts/FUnlock/event script with fixed positional context args
     func runScript(_ arg: String, rssi: Int? = nil, deviceName: String? = nil, uuid: UUID? = nil) {
         // 测试进程禁止执行真实用户脚本：单测绝不产生副作用
         guard NSClassFromString("XCTestCase") == nil else { return }
         guard let directory = try? FileManager.default.url(for: .applicationScriptsDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else { return }
         let file = directory.appendingPathComponent("event")
-        // 缺失/不可执行时直接返回，避免 Process 启动失败与日志噪声
-        guard FileManager.default.isExecutableFile(atPath: file.path) else { return }
-        let process = Process()
-        process.executableURL = file
-        var args = [arg]
-        if let r = rssi { args.append(String(r)) }
-        if let name = deviceName { args.append(name) }
-        args.append(makeFormatter("yyyy-MM-dd'T'HH:mm:ss").string(from: Date()))
-        process.arguments = args
-        try? process.run()
+        guard Self.isSafeUserScript(at: file) else { return }
+        let ts = makeFormatter("yyyy-MM-dd'T'HH:mm:ss").string(from: Date())
+        let args = [
+            Self.sanitizeLogValue(arg),
+            rssi.map(String.init) ?? "N/A",
+            Self.sanitizeLogValue(deviceName ?? ""),
+            ts,
+        ]
+        execQueue.async {
+            let process = Process()
+            process.executableURL = file
+            process.arguments = args
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
+            do {
+                try process.run()
+            } catch {
+                AppLog.error(.app, "userScriptRunFailed", [("error", error.localizedDescription)])
+                return
+            }
+            if done.wait(timeout: .now() + 10) == .timedOut {
+                process.terminate()
+                AppLog.error(.app, "userScriptTimeout", [("event", args.first ?? "")])
+            }
+        }
     }
 }
 
@@ -158,35 +194,64 @@ final class AutomationActionRunner: @unchecked Sendable {
         runShortcut(named: name)
     }
 
+    static func isValidShortcutName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.hasPrefix("-") && !trimmed.contains("\n") && !trimmed.contains("\r")
+    }
+
+    private func runProcessWithTimeout(executable: String, arguments: [String], timeout: TimeInterval = 10) -> (status: Int32, output: Data, timedOut: Bool)? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        // 并发排空 pipe 避免 >64KB 死锁，同时不阻塞 timeout 判定
+        var outputData = Data()
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+
+        let timedOut = done.wait(timeout: .now() + timeout) == .timedOut
+        if timedOut {
+            process.terminate()
+        }
+        _ = drainGroup.wait(timeout: .now() + 2)
+        return (process.terminationStatus, outputData, timedOut)
+    }
+
     func runShortcut(named name: String) {
-        guard !isTesting else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isTesting, Self.isValidShortcutName(trimmed) else { return }
         queue.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-            process.arguments = ["run", name]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            let done = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in done.signal() }
-            do {
-                try process.run()
-            } catch {
-                AppLog.error(.app, "shortcutRunFailed", [("name", name), ("error", "\(error)")])
+            guard let result = self.runProcessWithTimeout(
+                executable: "/usr/bin/shortcuts",
+                arguments: ["run", trimmed]
+            ) else {
+                AppLog.error(.app, "shortcutRunFailed", [("name", trimmed)])
                 return
             }
-            if done.wait(timeout: .now() + 10) == .timedOut {
-                process.terminate()
-                AppLog.error(.app, "shortcutTimeout", [("name", name)])
+            if result.timedOut {
+                AppLog.error(.app, "shortcutTimeout", [("name", trimmed)])
                 return
             }
-            if process.terminationStatus != 0 {
-                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(),
-                                    encoding: .utf8) ?? ""
+            if result.status != 0 {
+                let output = String(data: result.output, encoding: .utf8) ?? ""
                 AppLog.error(.app, "shortcutRunExit", [
-                    ("name", name),
-                    ("status", "\(process.terminationStatus)"),
-                    ("output", output)
+                    ("name", trimmed),
+                    ("status", "\(result.status)"),
+                    ("outputPrefix", String(output.prefix(200)))
                 ])
             }
         }
@@ -195,26 +260,17 @@ final class AutomationActionRunner: @unchecked Sendable {
     /// 校验快捷指令是否存在（`shortcuts list` 精确匹配），结果回主线程。
     func validateShortcut(named name: String) async -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isTesting else { return false }
+        guard Self.isValidShortcutName(trimmed), !isTesting else { return false }
         return await withCheckedContinuation { continuation in
             queue.async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-                process.arguments = ["list"]
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = Pipe()
-                let done = DispatchSemaphore(value: 0)
-                process.terminationHandler = { _ in done.signal() }
-                do {
-                    try process.run()
-                } catch {
+                guard let result = self.runProcessWithTimeout(
+                    executable: "/usr/bin/shortcuts",
+                    arguments: ["list"]
+                ), !result.timedOut, result.status == 0 else {
                     continuation.resume(returning: false)
                     return
                 }
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if done.wait(timeout: .now() + 10) == .timedOut { process.terminate() }
-                let names = String(data: data, encoding: .utf8)?
+                let names = String(data: result.output, encoding: .utf8)?
                     .components(separatedBy: .newlines) ?? []
                 let found = names.contains { $0.trimmingCharacters(in: .whitespaces) == trimmed }
                 continuation.resume(returning: found)

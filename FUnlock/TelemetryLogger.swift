@@ -54,7 +54,7 @@ final class TelemetryLogger: @unchecked Sendable {
         return home.appendingPathComponent("Library/Logs/FUnlock/shadow_telemetry.csv")
     }
 
-    /// 同步写入（测试专用，绕过异步队列）
+    /// 同步写入（测试专用；调度至串行 queue 确保 csvFormatter 与落盘互斥）
     func logSync(event: TelemetryEvent,
                  deviceModel: String?,
                  rawRSSI: Int,
@@ -66,10 +66,13 @@ final class TelemetryLogger: @unchecked Sendable {
                  durationMs: Double? = nil,
                  injectTime: Date? = nil,
                  confirmTime: Date? = nil) {
-        writeRecord(makeRecord(event: event, deviceModel: deviceModel, rawRSSI: rawRSSI,
-                               kalmanRSSI: kalmanRSSI, effectiveRSSI: effectiveRSSI,
-                               slope: slope, isAnomalous: isAnomalous, result: result,
-                               durationMs: durationMs, injectTime: injectTime, confirmTime: confirmTime))
+        let record = makeRecord(event: event, deviceModel: deviceModel, rawRSSI: rawRSSI,
+                                kalmanRSSI: kalmanRSSI, effectiveRSSI: effectiveRSSI,
+                                slope: slope, isAnomalous: isAnomalous, result: result,
+                                durationMs: durationMs, injectTime: injectTime, confirmTime: confirmTime)
+        queue.sync {
+            self.writeRecord(record)
+        }
     }
 
     // MARK: - 配置
@@ -136,20 +139,30 @@ final class TelemetryLogger: @unchecked Sendable {
                         durationMs: durationMs, injectTime: injectTime, confirmTime: confirmTime)
     }
 
-    private static func escapeCSV(_ field: String) -> String {
-        guard field.contains(",") || field.contains("\"") || field.contains("\n") else { return field }
-        return "\"\(field.replacingOccurrences(of: "\"", with: "\"\""))\""
+    static func escapeCSV(_ field: String) -> String {
+        // 防 CSV 公式注入（= / + / - / @ / \t / \r 前置单引号）并剥离控制回车避免破坏行结构
+        let cleaned = field.replacingOccurrences(of: "[\r\n]", with: " ", options: .regularExpression)
+        let formulaSafe: String
+        if let first = cleaned.first, ["=", "+", "-", "@", "\t"].contains(first) {
+            formulaSafe = "'" + cleaned
+        } else {
+            formulaSafe = cleaned
+        }
+        guard formulaSafe.contains(",") || formulaSafe.contains("\"") else { return formulaSafe }
+        return "\"\(formulaSafe.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
     private func ensureDirectory() {
         try? FileManager.default.createDirectory(
             at: logDirectory,
-            withIntermediateDirectories: true
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
     }
 
     /// 同步写入单条记录（在 utility 队列上调用）
     private func writeRecord(_ record: TelemetryRecord) {
+        ensureDirectory()
         // 容量滚动：超过 5MB 时把当前 CSV 归档为 .old（覆盖旧备份），新文件重写表头
         LogRotator.rotateIfNeeded(url: logFile, maxBytes: maxFileSize)
 
@@ -160,6 +173,7 @@ final class TelemetryLogger: @unchecked Sendable {
         let formatter = Self.csvFormatter
         let ts = formatter.string(from: record.timestamp)
         let model = Self.escapeCSV(record.deviceModel ?? "unknown")
+        let safeResult = Self.escapeCSV(record.result)
         let durationStr: String
         if let d = record.durationMs {
             durationStr = String(format: "%.2f", d)
@@ -168,18 +182,22 @@ final class TelemetryLogger: @unchecked Sendable {
         }
         let injectStr = record.injectTime.map { formatter.string(from: $0) } ?? "N/A"
         let confirmStr = record.confirmTime.map { formatter.string(from: $0) } ?? "N/A"
-        let line = "\(ts),\(record.eventType.rawValue),\(model),\(record.rawRSSI),\(String(format: "%.2f", record.kalmanRSSI)),\(String(format: "%.2f", record.effectiveRSSI)),\(String(format: "%.4f", record.slope)),\(record.isAnomalous),\(record.result),\(durationStr),\(injectStr),\(confirmStr)\n"
+        let line = "\(ts),\(record.eventType.rawValue),\(model),\(record.rawRSSI),\(String(format: "%.2f", record.kalmanRSSI)),\(String(format: "%.2f", record.effectiveRSSI)),\(String(format: "%.4f", record.slope)),\(record.isAnomalous),\(safeResult),\(durationStr),\(injectStr),\(confirmStr)\n"
 
         guard let data = line.data(using: .utf8) else { return }
 
-        if FileManager.default.fileExists(atPath: logFile.path) {
-            if let handle = try? FileHandle(forWritingTo: logFile) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                handle.closeFile()
+        do {
+            if FileManager.default.fileExists(atPath: logFile.path) {
+                let handle = try FileHandle(forWritingTo: logFile)
+                defer { try? handle.close() }
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: logFile, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFile.path)
             }
-        } else {
-            try? data.write(to: logFile)
+        } catch {
+            AppLog.error(.app, "telemetryWriteFailed", [("error", error.localizedDescription)])
         }
     }
 
@@ -188,6 +206,9 @@ final class TelemetryLogger: @unchecked Sendable {
         let size = (try? FileManager.default.attributesOfItem(atPath: logFile.path))?[.size] as? UInt64 ?? 0
         guard size == 0 else { return }
         let header = "Timestamp,Event_Type,Device_Model,Raw_RSSI,Kalman_RSSI,Effective_RSSI,Slope,Is_Anomalous,Result,Duration_ms,InjectTime,ConfirmTime\n"
-        try? header.data(using: .utf8)?.write(to: logFile)
+        if let data = header.data(using: .utf8) {
+            try? data.write(to: logFile, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFile.path)
+        }
     }
 }

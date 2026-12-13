@@ -2,7 +2,7 @@
 import XCTest
 @testable import FUnlock
 
-final class ConfigStoreTests: XCTestCase {
+@MainActor final class ConfigStoreTests: XCTestCase {
     private var store: ConfigStore!
     private var suiteName: String!
 
@@ -267,11 +267,10 @@ final class ConfigStoreTests: XCTestCase {
         // 影响评估:UIDefaults 的 double(forKey:) 对数值字符串可强制转换,UpdateChecker
         // 功能无损;缺陷仅为类型保真(object(forKey:) as? Double 失败)。
         // 修复 decodeSettingValue 支持 Double 后,应将本断言改为还原 Double 且数值相等。
-        let imported = store.defaults.object(forKey: Self.doubleKey)
-        XCTAssertTrue(imported is String,
-                      "已知类型漂移:Double 经 export→import 变为 String(见 finding);若本断言失败说明已修复,请同步改断言")
-        XCTAssertEqual(store.defaults.double(forKey: Self.doubleKey), 1_759_000_000.5, accuracy: 0.001,
-                       "数值字符串经 double(forKey:) 强制转换仍可读回,更新检查节流功能不受影响")
+        let imported = store.defaults.object(forKey: Self.doubleKey) as? Double
+        XCTAssertNotNil(imported, "lastUpdateCheck 导出再导入后应精确还原为 Double")
+        XCTAssertEqual(imported ?? 0, 1_759_000_000.5, accuracy: 0.001,
+                       "lastUpdateCheck 往返应保持浮点精度")
     }
 
     /// finding(2026-09-28): 值字符串化丢类型 — 纯数字/带符号数字字符串(如全数字 SSID、

@@ -17,7 +17,7 @@ extension EngineReducer {
         lockThreshold: Int?,
         pollInterval: TimeInterval = 2.0
     ) -> Double {
-        let cap: Double = lockThreshold.map { max(20.0, effectiveRSSI - Double($0) + 6.0) } ?? 20.0
+        let cap: Double = lockThreshold.map { max(20.0, effectiveRSSI - Double($0) + SignalHysteresisEngine.deepFadeDepth + 2.0) } ?? 20.0
         let grace = max(6.0, pollInterval + 2.0)
         let penalty: Double
         if elapsedSinceLastReceive <= grace {
@@ -94,6 +94,12 @@ extension EngineReducer {
         if let old = state.monitoredUUID, old != uuid {
             effects.append(.cancelPeripheralConnection)
         }
+        deactivateKeepAlive(state: &state, effects: &effects)
+        if case .wakingDisplay = state.unlockPhase {
+            effects.append(.releaseWakeAssertion)
+        }
+        state.unlockPhase = .idle
+        state.selfWakeStartedAt = nil
         state.monitoredUUID = uuid
         state.monitoredDeviceName = name
         resetBLETrackingState(state: &state)

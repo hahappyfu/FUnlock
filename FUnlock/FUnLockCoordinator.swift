@@ -98,13 +98,13 @@ extension FUn {
     ///   - effectiveRSSI: 最近一次采样的有效信号（dBm）
     ///   - elapsedSinceLastReceive: 距离最后一次采样的时间（秒）
     ///   - lockThreshold: 锁定阈值（dBm）。封顶与阈值联动：
-    ///     cap = max(20, effectiveRSSI − lockThreshold + 6)——强在场信号（≥阈值-20）
+    ///     cap = max(20, effectiveRSSI − lockThreshold + deepFadeDepth + 2)——强在场信号（≥阈值-20）
     ///     长时间衰减后仍能跌破锁定阈值，心跳锁路径不因封顶失效；nil 时封顶固定 20 dB
     ///   - pollInterval: 当前主动轮询间隔（0.5/2/8s），用于放宽免罚期
     static func decayedEffectiveRSSI(effectiveRSSI: Double, elapsedSinceLastReceive: TimeInterval,
                                      lockThreshold: Int?, pollInterval: TimeInterval = 2.0) -> Double {
         // 封顶：无阈值上下文固定 20 dB；有阈值时保证衰减深度足以跌破锁定阈值 6 dB
-        let cap: Double = lockThreshold.map { max(20.0, effectiveRSSI - Double($0) + 6.0) } ?? 20.0
+        let cap: Double = lockThreshold.map { max(20.0, effectiveRSSI - Double($0) + SignalHysteresisEngine.deepFadeDepth + 2.0) } ?? 20.0
         let grace = max(6.0, pollInterval + 2.0)
         let penalty: Double
         if elapsedSinceLastReceive <= grace {
@@ -192,8 +192,8 @@ extension FUn {
         bleQueue.async { [weak self] in
             guard let self else { return }
             let now = Date()
-            let (shouldClearUI, shouldNotifyAdvertisementStale) = self.lock.withLock {
-                guard self.scanner.monitoredUUID != nil else { return (false, false) }
+            let (shouldClearUI, shouldNotifyAdvertisementStale, shouldReport) = self.lock.withLock {
+                guard self.scanner.monitoredUUID != nil else { return (false, false, false) }
                 let staleThreshold = Self.signalStaleInterval(forPollInterval: self.scanner.handler.activePollInterval)
                 let lastReal = self.lastRealSampleTime ?? self.monitorStartedAt
                 let isStale = now.timeIntervalSince(lastReal) >= staleThreshold
@@ -204,7 +204,12 @@ extension FUn {
                 if shouldNotify {
                     self.advertisementStaleNotified = true
                 }
-                return (isStale, shouldNotify)
+                // 同一段失联只上报一次；真实采样到达时复位（见 updateMonitoredPeripheral）
+                let shouldReport = isStale && !self.signalStaleReported
+                if shouldReport {
+                    self.signalStaleReported = true
+                }
+                return (isStale, shouldNotify, shouldReport)
             }
             guard shouldClearUI else {
                 if self.lock.withLock({ self.scanner.monitoredUUID != nil }) {
@@ -212,14 +217,16 @@ extension FUn {
                 }
                 return
             }
-            self.resetDisplayRSSIDispatchThrottler()
-            AppLog.debug(.ble, "signalStale", [("reason", "noRealSample")])
+            if shouldReport {
+                self.resetDisplayRSSIDispatchThrottler()
+                AppLog.debug(.ble, "signalStale", [("reason", "noRealSample")])
+                Task { @MainActor [weak self] in
+                    self?.delegate?.updateRSSI(rssi: nil, active: false)
+                }
+            }
             if shouldNotifyAdvertisementStale {
                 AppLog.info(.ble, "bindingAdvertisementStale", [("threshold", "\(Int(Self.pairingExpiredThreshold))")])
-            }
-            Task { @MainActor [weak self] in
-                self?.delegate?.updateRSSI(rssi: nil, active: false)
-                if shouldNotifyAdvertisementStale {
+                Task { @MainActor [weak self] in
                     self?.delegate?.deviceAdvertisementStale()
                 }
             }
@@ -238,15 +245,17 @@ extension FUn {
     func handleSignalTimeoutTick() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            // 无监控设备时直接退出且不再续排，避免空转
+            guard self.lock.withLock({ self.scanner.monitoredUUID != nil }) else { return }
             let shouldLose: Bool = self.lock.withLock {
                 let lockOnIdle = ConfigStore.shared.bool(forKey: "lockOnIdle", default: true)
-                if lockOnIdle && self.isUserInputActive {
+                if lockOnIdle && self._inputMonitor?.isActive == true {
                     self.signalLostCount = 0
                     self.lastReceiveTime = Date()
                     self.pipeline.decayBaseline = Date()
                     return false
                 }
-                if Date().timeIntervalSince(self.lastReceiveTime) < self.signalTimeout {
+                if Date().timeIntervalSince(self.lastReceiveTime) < self._signalTimeout {
                     return false
                 }
                 self.signalLostCount += 1
@@ -298,7 +307,7 @@ extension FUn {
     /// 信号丢失（3 次连续超时）统一复位：清在场标志、有效信号复位到无信号档（-100）、
     /// 通知 UI（rssi 置 nil，与总览「无信号」判据一致），避免菜单栏残留冻结的旧信号值
     func markSignalLost() {
-        let wasPresent = lock.withLock {
+        let (wasPresent, keepStaleTimer) = lock.withLock {
             let was = presence
             presence = false
             signalLostCount = 0
@@ -306,9 +315,14 @@ extension FUn {
             if effectiveRSSI > -100.0 {
                 effectiveRSSI = -100.0
             }
-            return was
+            // advertisementOnly 在尚未发出「广播陈旧」提示前保留 .signalStale 链，
+            // 否则该提示永远没有机会触发
+            let keep = scanner.monitoredBinding?.transport == .advertisementOnly && !advertisementStaleNotified
+            return (was, keep)
         }
-        scheduler.cancel(.signalStale)
+        if !keepStaleTimer {
+            scheduler.cancel(.signalStale)
+        }
         resetDisplayRSSIDispatchThrottler()
         AppLog.info(.lock, "deviceLost", [("reason", "consecutiveTimeouts"), ("count", "3")])
         Task { @MainActor [weak self] in
@@ -358,7 +372,13 @@ extension FUn {
     func handleHeartbeatTick() {
         bleQueue.async { [weak self] in
             guard let self else { return }
-            let shouldStop = self.lock.withLock { !self.presence }
+            let (shouldStop, lockDisabled) = self.lock.withLock {
+                (!self.presence, self._lockRSSI == Self.LOCK_DISABLED)
+            }
+            if lockDisabled {
+                self.scheduler.cancel(.heartbeat)
+                return
+            }
             if shouldStop {
                 self.cancelHeartbeat()
                 return
@@ -379,9 +399,14 @@ extension FUn {
                 if hasTimer {
                     self.reevaluateLockTimer(effectiveRSSI: eff, lockThreshold: Int(threshold))
                 } else if self.shouldSuppressLockForUserActivity(effectiveRSSI: eff, lockThreshold: Int(threshold)) {
-                    self.lock.withLock {
-                        self.lastReceiveTime = Date()
-                        self.pipeline.decayBaseline = Date()
+                    // 仅在 15s 键鼠活跃期内刷新采样基线；15s–180s 浅衰落空闲保护期不得伪造 lastReceiveTime，
+                    // 否则离场断流后衰减永远冻结在浅衰落区，且 signalTimeout 兜底链也会被饿死。
+                    if inputActive {
+                        self.lock.withLock {
+                            let now = Date()
+                            self.lastReceiveTime = now
+                            self.pipeline.decayBaseline = now
+                        }
                     }
                 } else {
                     AppLog.info(.lock, "heartbeatLockTimerStart", [("effectiveRSSI", "\(Int(eff))"), ("threshold", "\(Int(threshold))")])
@@ -482,10 +507,14 @@ extension FUn {
         } else if fade == .plateau && desired > duration + 0.5 {
             if shouldSuppressLockForUserActivity(effectiveRSSI: effectiveRSSI, lockThreshold: lockThreshold) {
                 scheduler.cancel(.lockConfirm)
+                let inputActive = isUserInputActive
                 lock.withLock {
                     clearProximityTimerLocked()
-                    lastReceiveTime = Date()
-                    pipeline.decayBaseline = Date()
+                    if inputActive {
+                        let now = Date()
+                        lastReceiveTime = now
+                        pipeline.decayBaseline = now
+                    }
                 }
                 AppLog.info(.lock, "lockTimerCancelledByPlateauWarm", [
                     ("eff", String(format: "%.1f", effectiveRSSI)),
@@ -546,9 +575,23 @@ extension FUn {
     }
 
     /// 锁屏计时器触发：先做单样本结算守卫，再执行常规阈值/输入/冷静期判定。
-    func handleLockTimerFire() {
+    func handleLockTimerFire(scheduledAt: Date) {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            // 旧 fire 校验：若已重排更新的 .lockConfirm，本次触发作废
+            if let next = self.scheduler.scheduledDate(for: .lockConfirm),
+               next > scheduledAt.addingTimeInterval(0.01) {
+                return
+            }
+            let (hasMonitored, lockDisabled) = self.lock.withLock {
+                (self.scanner.monitoredUUID != nil, self._lockRSSI == Self.LOCK_DISABLED)
+            }
+            guard hasMonitored else { return }
+            if lockDisabled {
+                self.scheduler.cancel(.lockConfirm)
+                self.lock.withLock { self.clearProximityTimerLocked() }
+                return
+            }
             let (startedAt, pollBefore, extended, lastRecv, startedByDisconnect, bypassWarm, linkConnected) = self.lock.withLock {
                 (self.lockTimerStartedAt, self.pollIntervalBeforeLockTimer, self.lockTimerExtended, self.lastReceiveTime,
                  self.lockTimerStartedByDisconnect, self.lockTimerBypassInputWarm,
@@ -595,10 +638,14 @@ extension FUn {
                 bypass: bypassWarm || linkDisconnected
             ) {
                 AppLog.info(.lock, "lockTimerDeferred", [("reason", "inputWarm"), ("idleSeconds", String(format: "%.1f", self.userIdleSeconds))])
+                let inputActive = self.isUserInputActive
                 self.lock.withLock {
                     self.clearProximityTimerLocked()
-                    self.lastReceiveTime = Date()
-                    self.pipeline.decayBaseline = Date()
+                    if inputActive {
+                        let now = Date()
+                        self.lastReceiveTime = now
+                        self.pipeline.decayBaseline = now
+                    }
                 }
                 return
             }
@@ -627,6 +674,7 @@ extension FUn {
         // 锁定禁用（-100）：统一语义为「关闭自动锁屏」，不启动/不保留锁屏计时器
         if lRSSI == Self.LOCK_DISABLED {
             scheduler.cancel(.lockConfirm)
+            cancelHeartbeat()
             lock.withLock { clearProximityTimerLocked() }
             return
         }
@@ -668,9 +716,12 @@ extension FUn {
                         ("idleSeconds", String(format: "%.1f", self.userIdleSeconds)),
                         ("lockOnIdle", "\(lockOnIdle)"),
                     ])
-                    lock.withLock {
-                        lastReceiveTime = Date()
-                        pipeline.decayBaseline = Date()
+                    if self.isUserInputActive {
+                        lock.withLock {
+                            let now = Date()
+                            lastReceiveTime = now
+                            pipeline.decayBaseline = now
+                        }
                     }
                 } else {
                     let fade = SignalHysteresisEngine.lockFadeKind(

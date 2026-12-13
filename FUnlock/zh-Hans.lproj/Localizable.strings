@@ -244,6 +244,7 @@
 "diagnostics_empty" = "暂无决策记录";
 "diagnostics_empty_hint" = "解锁和锁屏事件会自动记录在此。";
 "diagnostics_clear" = "清空记录";
+"diagnostics_clear_confirm" = "所有决策记录将被永久删除，此操作无法撤销。";
 "reason_no_presence" = "设备不在范围内";
 "reason_signal_below_threshold" = "信号未达解锁阈值";
 "reason_unlock_cooldown" = "解锁冷却中";
@@ -300,6 +301,8 @@
 "blocked" = "已阻止";
 "info" = "信息";
 "stats_chart_signal" = "信号曲线";
+"stop_search" = "停止搜索";
+"settings_section_shortcuts" = "快捷键";
 "stats_chart_slope" = "斜率变化";
 "sidebar_toggle" = "显示或隐藏侧边栏";
 "diagnostics_today" = "今天";
@@ -337,7 +340,7 @@
 "settings_export_filename" = "FUnlock-全部设置.json";
 "settings_export_done" = "全部设置已导出";
 "settings_import_all_confirm" = "导入将替换当前全部设置";
-"settings_import_all_confirm_desc" = "文件中的设置将覆盖现有值，清单外的旧设置会被清除。导入后部分选项需重启应用生效。确定继续？";
+"settings_import_all_confirm_desc" = "文件中的设置将覆盖现有值，清单外的旧设置会被清除，同时替换已绑定设备、可信 Wi-Fi 与通知设置。导入后部分选项需重启应用生效。确定继续？";
 "settings_import_done" = "已导入 %d 项设置，部分选项需重启生效";
 "settings_import_failed" = "导入失败：文件格式不正确";
 
@@ -461,3 +464,38 @@
 "shortcut_not_found" = "未找到快捷指令";
 "shortcut_hint" = "后台执行 /usr/bin/shortcuts，10 秒超时；名称需完全一致。";
 "pairing_expired_warn" = "已长时间未收到「%@」的信号。若设备就在身边，请先在系统蓝牙中重新配对，再点击打开 FUnlock 重新选择设备。";
+
+// 更新与诊断补全（2026-12-13 审计修复）
+"update_ready_title" = "新版本已准备就绪";
+"update_ready_info" = "新版本已下载完成。是否立即退出、校验开发者签名并安装更新？";
+"update_install_now" = "立即安装并重启";
+"update_err_script_creation" = "安装脚本创建失败";
+"update_err_script_launch" = "安装脚本启动失败";
+"update_err_signature_invalid" = "下载的应用签名验证失败";
+"update_err_team_mismatch" = "下载应用的开发者身份校验失败";
+"update_err_target_not_writable" = "当前应用位于只读或系统隔离路径，无法自动覆盖更新，请手动下载替换。";
+"update_err_invalid_version" = "无效的发布版本号";
+"update_err_http_status" = "下载失败（HTTP %d）";
+"update_err_archive_too_large" = "更新压缩包体积异常或超出限制";
+"update_err_unzip_failed" = "解压更新包失败";
+"update_err_bundle_mismatch" = "Bundle ID 不匹配";
+"update_err_version_downgrade" = "下载版本不高于当前版本，已阻止回滚安装";
+"update_err_app_not_found" = "更新包中未找到 FUnlock.app";
+
+// MARK: - Status & Charts (audit remediation)
+"status_disabled" = "已禁用";
+"calibration_samples_format" = "已采集 %d 个样本";
+"chart_time" = "时间";
+"chart_raw_rssi" = "原始 RSSI";
+"chart_kalman" = "卡尔曼";
+"chart_effective" = "有效值";
+"chart_slope" = "斜率";
+"chart_series_type" = "类型";
+"chart_baseline" = "基线";
+"chart_event" = "事件";
+"chart_zero_line" = "零线";
+"chart_rise_threshold" = "上升阈值";
+"chart_drop_threshold" = "下降阈值";
+"chart_slope_direction" = "方向";
+"chart_rising" = "上升";
+"chart_falling" = "下降";

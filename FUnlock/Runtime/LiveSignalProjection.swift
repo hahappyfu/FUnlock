@@ -20,13 +20,10 @@ final class LiveSignalProjection {
         smoothedRSSI: Double? = nil
     ) {
         isVisible = visible
-        if visible {
-            if let currentRSSI { self.rssi = currentRSSI }
-            if let smoothedRSSI { self.smoothedRSSI = smoothedRSSI }
-            self.samples = store.snapshot()
-        } else {
-            self.samples = []
-        }
+        // 无条件回写：hidden 时以 nil 清掉陈旧 RSSI，避免重新可见瞬间闪现旧值
+        self.rssi = currentRSSI
+        if let smoothedRSSI { self.smoothedRSSI = smoothedRSSI }
+        self.samples = visible ? store.snapshot() : []
     }
 
     func ingestRSSI(_ raw: Int?, smoothed: Double?, store: SignalDataStore? = nil) {

@@ -4,6 +4,7 @@
 
 import SwiftUI
 import AppKit
+import FUnlockUI
 
 // MARK: - 系统语义色包装
 
@@ -113,6 +114,15 @@ enum StatusTone: Equatable, Sendable {
         case .amber: FUnlockTheme.State.amberTextAlt.color
         case .danger: FUnlockTheme.State.dangerTextAlt.color
         case .neutral: FUnlockTheme.Text.secondary.color
+        }
+    }
+
+    var uiTone: UITone {
+        switch self {
+        case .safe: .safe
+        case .amber: .amber
+        case .danger: .danger
+        case .neutral: .neutral
         }
     }
 }

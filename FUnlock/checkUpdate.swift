@@ -21,6 +21,10 @@ class UpdateChecker {
 
     func check() {
         guard !notified, !checking else { return }
+        // 测试环境中无 mock 注入时不发真实外网请求，防止污染 lastUpdateCheck 或 CI 失败
+        if fetchLatestTagOverride == nil, NSClassFromString("XCTestCase") != nil {
+            return
+        }
         let now = Date().timeIntervalSince1970
         guard now - lastCheckAt >= interval else { return }
         doCheck()
@@ -103,14 +107,15 @@ class UpdateChecker {
     }
 
     private func isNewVersion(_ remoteVersion: String) -> Bool {
-        guard let local = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+        guard UpdateDownloader.isValidVersion(remoteVersion),
+              let local = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             return false
         }
         return Self.compareVersions(remoteVersion, local) == .orderedDescending
     }
 
     /// semver 比较：返回 .orderedAscending / .orderedSame / .orderedDescending（static 供单元测试）
-    static func compareVersions(_ v1: String, _ v2: String) -> ComparisonResult {
+    nonisolated static func compareVersions(_ v1: String, _ v2: String) -> ComparisonResult {
         let parts1 = v1.split(separator: ".").compactMap { Int($0) }
         let parts2 = v2.split(separator: ".").compactMap { Int($0) }
         let maxLen = max(parts1.count, parts2.count)

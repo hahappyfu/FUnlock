@@ -34,9 +34,8 @@ final class ConfigStore: @unchecked Sendable {
 
     /// 一次性迁移：把旧 standard 的指定 key 搬到 suite。
     /// - Parameter keys: 需要迁移的业务 key 清单（不含系统 key）。
-    func migrateIfNeeded(fromKeys keys: [String]) {
+    func migrateIfNeeded(fromKeys keys: [String], source standard: UserDefaults = .standard) {
         guard !defaults.bool(forKey: ConfigStore.didMigrateKey) else { return }
-        let standard = UserDefaults.standard
         // cfprefsd 缓存可能未就绪：阻塞同步磁盘，确保 standard 有值时能读到（避免空跑迁移）
         standard.synchronize()
         for key in keys {
@@ -195,12 +194,12 @@ final class ConfigStore: @unchecked Sendable {
             // Bark 服务器明文 http 会泄漏推送 Key：非空时必须是 https
             if key == "barkNotifyServer" {
                 let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !normalized.isEmpty && !normalized.lowercased().hasPrefix("https://") {
+                if !normalized.isEmpty && !BarkNotifier.isValidServer(normalized) {
                     AppLog.error(.app, "importRejectedNonHTTPS", [("key", key), ("value", normalized)])
                     continue
                 }
             }
-            let value = ConfigStore.decodeSettingValue(raw, key: key)
+            guard let value = ConfigStore.decodeSettingValue(raw, key: key) else { continue }
             defaults.set(value, forKey: key)
             applied += 1
         }
@@ -246,27 +245,26 @@ final class ConfigStore: @unchecked Sendable {
     static let dataKeys: Set<String> = ["profiles", "deviceBinding"]
 
     /// 导入按 key 已知类型还原：Bool 兼容旧版 "1"/"0"；stringKeys 恒为 String（不误转 Int）。
-    private static func decodeSettingValue(_ raw: String, key: String) -> Any {
-        if raw.hasPrefix(dataPrefix) {
-            if let d = Data(base64Encoded: String(raw.dropFirst(dataPrefix.count))) {
-                return d
+    private static func decodeSettingValue(_ raw: String, key: String) -> Any? {
+        if dataKeys.contains(key) {
+            if raw.hasPrefix(dataPrefix) {
+                if let data = Data(base64Encoded: String(raw.dropFirst(dataPrefix.count))) {
+                    return key == "profiles" ? ProfileManager.sanitizeProfilesData(data) : data
+                }
+                AppLog.error(.app, "importBase64DecodeFailed", [("prefix", String(raw.prefix(48)))])
             }
-            AppLog.error(.app, "importBase64DecodeFailed", [("prefix", String(raw.prefix(48)))])
-        }
-        if boolKeys.contains(key) {
-            if raw == "true" { return true }
-            if raw == "false" { return false }
-            // 旧版导出格式兼容："1"/"0" 视为布尔
-            if raw == "1" { return true }
-            if raw == "0" { return false }
-        }
-        if stringKeys.contains(key) {
-            // 字符串键恒为 String：纯数字（SSID/手机号）不得误转 Int
             return raw
         }
-        if intKeys.contains(key) || dataKeys.contains(key) || key == "lastUpdateCheck" {
-            if let i = Int(raw) { return i }
+        if boolKeys.contains(key) {
+            switch raw {
+            case "true", "1": return true
+            case "false", "0": return false
+            default: return nil
+            }
         }
+        if intKeys.contains(key) { return Int(raw) }
+        if key == "lastUpdateCheck" { return Double(raw) }
+        if stringKeys.contains(key) { return raw }
         if raw == "true" { return true }
         if raw == "false" { return false }
         if let i = Int(raw) { return i }

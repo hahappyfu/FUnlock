@@ -1,9 +1,10 @@
 // DiagnosticsView.swift
-// 信号与诊断：真数据 KPI + 信号/斜率曲线 + 决策时间线（40 行分块）
+// 信号与诊断：统一采用原生 Form(.grouped) 分节 —— 统计指标 + 信号图表 + 决策时间线
 
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import FUnlockUI
 
 extension DecisionCategory {
     /// 过滤器 chip 的本地化 key
@@ -34,6 +35,16 @@ struct DiagnosticsView: View {
 
     @State private var filter: DecisionCategory?
     @State private var chartMode: ChartMode = .signal
+    @State private var showClearConfirmation = false
+    @State private var exportAlert: ExportAlert?
+    @State private var windowVisible = false
+
+    private static let exportQueue = DispatchQueue(label: "com.funlock.diagnostics.export", qos: .userInitiated)
+
+    private struct ExportAlert: Identifiable {
+        let id = UUID()
+        let message: String
+    }
 
     private var dataStore = SignalDataStore.shared
 
@@ -53,11 +64,10 @@ struct DiagnosticsView: View {
     private var groupedEvents: [(title: String, events: [DecisionEvent])] {
         let cal = Calendar.current
         let events = filteredEvents.reversed()
-        return Dictionary(grouping: events) { event in
+        let grouped = Dictionary(grouping: events) { event in
             cal.startOfDay(for: event.timestamp)
         }
-        .keys.sorted(by: >)
-        .map { day in
+        return grouped.keys.sorted(by: >).map { day in
             let title: String
             if cal.isDateInToday(day) {
                 title = t("diagnostics_today")
@@ -66,32 +76,40 @@ struct DiagnosticsView: View {
             } else {
                 title = day.formatted(.dateTime.month().day())
             }
-            let dayEvents = events.filter { cal.isDate($0.timestamp, inSameDayAs: day) }
-            return (title, dayEvents)
+            return (title, grouped[day] ?? [])
         }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
-                guardCard
-                chartsCard
-                timelineHeader
-                if filteredEvents.isEmpty {
-                    emptyState
-                } else {
-                    timeline
-                }
-                clearFooter
-            }
-            .padding(.horizontal, FUnlockTheme.Space.lg)
-            .padding(.top, FUnlockTheme.Space.md)
-            .padding(.bottom, FUnlockTheme.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        Form {
+            guardSection
+            chartsSection
+            timelineSection
+            footerSection
+        }
+        .formStyle(.grouped)
+        .confirmationDialog(
+            t("diagnostics_clear"),
+            isPresented: $showClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(t("diagnostics_clear"), role: .destructive) { logger.clear() }
+            Button(t("cancel"), role: .cancel) {}
+        } message: {
+            Text(t("diagnostics_clear_confirm"))
+        }
+        .alert(item: $exportAlert) { item in
+            Alert(
+                title: Text(t("export_diagnostics")),
+                message: Text(item.message),
+                dismissButton: .default(Text(t("ok")))
+            )
         }
         .onAppear {
+            windowVisible = true
             if logger.events.isEmpty { logger.loadHistory() }
         }
+        .onDisappear { windowVisible = false }
     }
 
     // MARK: - KPI（4 列等宽指标带）
@@ -100,48 +118,39 @@ struct DiagnosticsView: View {
     private var todayLocks: Int { StatsCalculator.todayLocks(logger.events) }
     private var thisWeekUnlocks: Int { StatsCalculator.thisWeekUnlocks(logger.events) }
 
-    private var guardCard: some View {
-        FUnlockCard(padding: FUnlockTheme.Space.md, cornerRadius: FUnlockTheme.Radius.lg) {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                Text(t("stats_guard_title"))
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-
-                HStack(spacing: 0) {
-                    statBlock(t("stats_today_unlocks"), value: "\(todayUnlocks)",
-                              tone: .safe)
-                    kpiDivider
-                    statBlock(t("stats_week_unlocks"), value: "\(thisWeekUnlocks)",
-                              tone: .neutral)
-                    kpiDivider
-                    statBlock(t("stats_today_locks"), value: "\(todayLocks)",
-                              tone: .amber)
-                    kpiDivider
-                    statBlock(t("stats_estimated_saved"), value: savedTimeText,
-                              tone: .safe, accentValue: true)
-                }
+    private var guardSection: some View {
+        Section {
+            HStack(spacing: 0) {
+                statBlock(t("stats_today_unlocks"), value: "\(todayUnlocks)")
+                kpiDivider
+                statBlock(t("stats_week_unlocks"), value: "\(thisWeekUnlocks)")
+                kpiDivider
+                statBlock(t("stats_today_locks"), value: "\(todayLocks)")
+                kpiDivider
+                statBlock(t("stats_estimated_saved"), value: savedTimeText)
             }
+            .padding(.vertical, 4)
+        } header: {
+            Text(t("stats_guard_title"))
         }
     }
 
     private var kpiDivider: some View {
-        Rectangle()
-            .fill(FUnlockTheme.Surface.border.color)
-            .frame(width: 1, height: 34)
-            .padding(.horizontal, FUnlockTheme.Space.sm)
+        Divider()
+            .frame(height: 30)
+            .padding(.horizontal, FUnlockDesign.Space.sm)
             .accessibilityHidden(true)
     }
 
-    private func statBlock(_ title: String, value: String, tone: StatusTone,
-                           accentValue: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func statBlock(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Text(value)
                 .font(.title3.monospacedDigit().weight(.semibold))
-                .foregroundStyle(accentValue ? tone.textColor : .primary)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
@@ -157,14 +166,13 @@ struct DiagnosticsView: View {
 
     // MARK: - 图表
 
-    private var chartsCard: some View {
-        softCard {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-                HStack(spacing: FUnlockTheme.Space.xs) {
+    private var chartsSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: FUnlockDesign.Space.sm) {
+                HStack(spacing: FUnlockDesign.Space.xs) {
                     Text(t("stats_signal_diagnostics"))
                         .font(.headline)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
-                    Spacer(minLength: FUnlockTheme.Space.xs)
+                    Spacer(minLength: FUnlockDesign.Space.xs)
                     Picker("", selection: $chartMode) {
                         ForEach(ChartMode.allCases, id: \.self) { mode in
                             Text(t(mode.rawValue)).tag(mode)
@@ -178,11 +186,12 @@ struct DiagnosticsView: View {
                 TimelineView(.periodic(from: .now, by: 1.0)) { _ in
                     let currentSamples = dataStore.snapshot()
                     if currentSamples.isEmpty {
-                        Text(t("stats_no_data"))
-                            .font(.callout)
-                            .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, FUnlockTheme.Space.md)
+                        ContentUnavailableView(
+                            t("stats_no_data"),
+                            systemImage: "waveform.path.ecg"
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, FUnlockDesign.Space.xs)
                     } else {
                         chartBody(samples: currentSamples)
                         HStack {
@@ -192,9 +201,28 @@ struct DiagnosticsView: View {
                     }
                 }
             }
+            .padding(.vertical, 2)
         }
     }
 
+    @ViewBuilder
+    private var chartTimelineContent: some View {
+        let currentSamples = dataStore.snapshot()
+        if currentSamples.isEmpty {
+            ContentUnavailableView(
+                t("stats_no_data"),
+                systemImage: "waveform.path.ecg"
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, FUnlockDesign.Space.xs)
+        } else {
+            chartBody(samples: currentSamples)
+            HStack {
+                Spacer(minLength: 0)
+                chartLegend
+            }
+        }
+    }
     @ViewBuilder
     private func chartBody(samples: [SignalSample]) -> some View {
         switch chartMode {
@@ -208,18 +236,18 @@ struct DiagnosticsView: View {
     }
 
     private var chartLegend: some View {
-        HStack(spacing: FUnlockTheme.Space.md) {
+        HStack(spacing: FUnlockDesign.Space.md) {
             if chartMode == .signal {
-                legendDot(color: .gray, label: "Raw RSSI")
-                legendDot(color: .blue, label: "Kalman")
-                legendDot(color: .purple, label: "Effective")
+                legendDot(color: .gray.opacity(0.6), label: t("chart_raw_rssi"))
+                legendDot(color: Color.accentColor, label: t("chart_kalman"))
+                legendDot(color: .purple.opacity(0.75), label: t("chart_effective"))
                 legendDot(color: .red, label: t("stats_anomaly"))
             } else {
-                legendDot(color: .orange, label: "Slope")
+                legendDot(color: .orange, label: t("chart_slope"))
             }
         }
         .font(.caption2)
-        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+        .foregroundStyle(.secondary)
     }
 
     private func legendDot(color: Color, label: String) -> some View {
@@ -229,55 +257,52 @@ struct DiagnosticsView: View {
         }
     }
 
-    // MARK: - 时间线标题与分段过滤
+    // MARK: - 时间线
 
-    private var timelineHeader: some View {
-        HStack(spacing: FUnlockTheme.Space.sm) {
-            Text(t("diagnostics_subtitle"))
-                .font(.headline)
-                .foregroundStyle(.primary)
-            Spacer(minLength: FUnlockTheme.Space.xs)
-            Picker("", selection: $filter) {
-                Text(t("diagnostics_all")).tag(DecisionCategory?.none)
-                ForEach(DecisionCategory.allCases, id: \.self) { cat in
-                    Text(t(cat.filterKey)).tag(DecisionCategory?.some(cat))
+    private var timelineSection: some View {
+        Section {
+            HStack(spacing: FUnlockDesign.Space.sm) {
+                Text(t("diagnostics_subtitle"))
+                    .font(.headline)
+                Spacer(minLength: FUnlockDesign.Space.xs)
+                Picker("", selection: $filter) {
+                    Text(t("diagnostics_all")).tag(DecisionCategory?.none)
+                    ForEach(DecisionCategory.allCases, id: \.self) { cat in
+                        Text(t(cat.filterKey)).tag(DecisionCategory?.some(cat))
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(t("diagnostics_subtitle"))
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-        }
-        .padding(.top, 4)
-    }
 
-    // MARK: - 时间轴
-
-    /// 轴布局常量：保持 columnWidth / 2 == lineOffset + lineWidth / 2 即可让圆点与竖线对齐
-    private enum AxisLayout {
-        static let columnWidth: CGFloat = 18
-        static let dotSize: CGFloat = 9
-        static let lineWidth: CGFloat = 2
-        static let guideLineWidth: CGFloat = 1.5
-        static let guideLineOpacity: Double = 0.2
-    }
-
-    private var timeline: some View {
-        LazyVStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-            ForEach(groupedEvents, id: \.title) { group in
-                Text(group.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    .padding(.top, 2)
-                // 分块渲染：同一天可能有数百条事件，整组作为单个渲染单元会让滚动每帧重建
-                ForEach(makeChunks(from: group.events)) { chunk in
-                    timelineGroup(events: chunk.events)
+            if filteredEvents.isEmpty {
+                EmptyStatePanel(
+                    icon: "waveform.path.ecg",
+                    title: t("diagnostics_empty"),
+                    message: t("diagnostics_empty_hint")
+                )
+            } else {
+                LazyVStack(alignment: .leading, spacing: FUnlockDesign.Space.sm) {
+                    ForEach(groupedEvents, id: \.title) { group in
+                        Text(group.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                        // 分块渲染：同一天可能有数百条事件，整组作为单个渲染单元会让滚动每帧重建
+                        ForEach(makeChunks(from: group.events)) { chunk in
+                            timelineChunk(events: chunk.events)
+                        }
+                    }
                 }
+                .padding(.vertical, 2)
             }
         }
     }
 
-    /// 单张卡片的最大行数：控制滚动时单次重建的渲染单元规模
-    static let timelinePageSize = 40
+    /// 单块最大行数：控制滚动时单次重建的渲染单元规模
+    nonisolated static let timelinePageSize = 40
 
     private struct EventChunk: Identifiable {
         let id: UUID
@@ -290,18 +315,12 @@ struct DiagnosticsView: View {
         }
     }
 
-    private func timelineGroup(events: [DecisionEvent]) -> some View {
-        softCard(padding: FUnlockTheme.Space.xs) {
-            ZStack(alignment: .topLeading) {
-                Rectangle()
-                    .fill(FUnlockTheme.Surface.border.color)
-                    .frame(width: AxisLayout.guideLineWidth)
-                    .padding(.leading, AxisLayout.columnWidth / 2 - AxisLayout.guideLineWidth / 2)
-                    .padding(.vertical, 2)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(events) { event in
-                        itemRow(for: event)
-                    }
+    private func timelineChunk(events: [DecisionEvent]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(events.enumerated()), id: \.element.id) { index, event in
+                itemRow(for: event)
+                if index < events.count - 1 {
+                    Divider()
                 }
             }
         }
@@ -310,48 +329,45 @@ struct DiagnosticsView: View {
 
     private func itemRow(for event: DecisionEvent) -> some View {
         let iconInfo = event.icon
-        return HStack(alignment: .top, spacing: FUnlockTheme.Space.xs) {
-            Circle()
-                .fill(iconInfo.1.opacity(0.22))
-                .frame(width: AxisLayout.dotSize, height: AxisLayout.dotSize)
-                .overlay(Circle().stroke(iconInfo.1, lineWidth: AxisLayout.lineWidth))
-                .frame(width: AxisLayout.columnWidth)
+        return HStack(alignment: .top, spacing: FUnlockDesign.Space.xs) {
+            Image(systemName: iconInfo.0)
+                .font(.callout)
+                .foregroundStyle(iconInfo.1)
+                .frame(width: 18, alignment: .center)
+                .padding(.top, 2)
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Image(systemName: iconInfo.0)
-                        .font(.caption)
-                        .foregroundStyle(iconInfo.1)
-                        .frame(width: 16)
                     Text(t(event.reason?.titleKey ?? event.outcome.rawValue))
                         .font(.body.weight(.medium))
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
                     Text(Self.timeString(event.timestamp))
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
                 }
                 if !event.detail.isEmpty {
                     Text(event.detail)
                         .font(.caption)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
                 if let screenKey = DecisionEvent.screenLabel(event.screen) {
                     Text(t(screenKey))
                         .font(.caption)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.tertiary)
                 }
-                HStack(spacing: FUnlockTheme.Space.xs) {
+                HStack(spacing: FUnlockDesign.Space.xs) {
                     if let rssi = event.rssi, event.detail.isEmpty {
                         Text("\(rssi) dBm")
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                            .foregroundStyle(.secondary)
                     }
                     if let device = event.device {
                         Text(device)
                             .font(.caption)
-                            .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if let action = event.reason?.action {
@@ -362,7 +378,7 @@ struct DiagnosticsView: View {
                 }
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
     }
 
     // MARK: - 操作
@@ -385,40 +401,15 @@ struct DiagnosticsView: View {
         }
     }
 
-    // MARK: - 空状态 / 清空
-
-    private var emptyState: some View {
-        VStack(spacing: FUnlockTheme.Space.xs) {
-            Image(systemName: "waveform.path.ecg")
-                .font(.title2)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            Text(t("diagnostics_empty"))
-                .font(.body)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
-            Text(t("diagnostics_empty_hint"))
-                .font(.caption)
-                .foregroundStyle(FUnlockTheme.Text.tertiary.color)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, FUnlockTheme.Space.xl)
-    }
-
-    private var clearFooter: some View {
-        HStack {
-            Button(t("export_diagnostics")) { exportDiagnostics() }
-                .buttonStyle(.bordered)
-            Spacer()
-            Button(t("diagnostics_clear"), role: .destructive) { logger.clear() }
-                .buttonStyle(.bordered)
-        }
-    }
-
-    /// 统一精密卡片容器
-    private func softCard<Content: View>(padding: CGFloat = FUnlockTheme.Space.md,
-                                         @ViewBuilder content: () -> Content) -> some View {
-        FUnlockCard(padding: padding, cornerRadius: FUnlockTheme.Radius.lg) {
-            content()
+    private var footerSection: some View {
+        Section {
+            HStack {
+                Button(t("export_diagnostics")) { exportDiagnostics() }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button(t("diagnostics_clear"), role: .destructive) { showClearConfirmation = true }
+                    .buttonStyle(.bordered)
+            }
         }
     }
 
@@ -432,72 +423,58 @@ struct DiagnosticsView: View {
             TelemetryLogger.shared.testLogFile,
             ScriptRunner.shared.eventsLogURL,
         ].compactMap { $0 }.filter { fm.fileExists(atPath: $0.path) }
-
         guard !candidates.isEmpty else {
-            let alert = NSAlert()
-            alert.messageText = t("export_diagnostics")
-            alert.informativeText = t("diagnostics_empty")
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: t("ok"))
-            alert.runModal()
+            exportAlert = ExportAlert(message: t("diagnostics_empty"))
             return
         }
-
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
         let defaultName = "FUnlock-diagnostics-\(df.string(from: Date())).zip"
-
         let panel = NSSavePanel()
         panel.nameFieldStringValue = defaultName
         panel.allowedContentTypes = [.zip]
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        // 移出主线程：文件拷贝 + 同步 zip 打包（Process.waitUntilExit 会阻塞到子进程结束）
-        Task.detached(priority: .userInitiated) {
-            do {
-                try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-                for src in candidates {
-                    let dst = tmpDir.appendingPathComponent(src.lastPathComponent)
-                    try? FileManager.default.copyItem(at: src, to: dst)
-                }
-                if FileManager.default.fileExists(atPath: dest.path) { try? FileManager.default.removeItem(at: dest) }
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-                let fileNames = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
-                task.arguments = ["-j", dest.path] + fileNames
-                task.currentDirectoryURL = tmpDir
-                try task.run()
-                task.waitUntilExit()
-                guard task.terminationStatus == 0 else { throw NSError(domain: "zip", code: Int(task.terminationStatus)) }
-                try? FileManager.default.removeItem(at: tmpDir)
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = t("export_diagnostics")
-                    alert.informativeText = dest.path
-                    alert.alertStyle = .informational
-                    alert.addButton(withTitle: t("ok"))
-                    alert.runModal()
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: tmpDir)
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = t("export_diagnostics")
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: t("ok"))
-                    alert.runModal()
+        panel.begin { response in
+            guard response == .OK, let dest = panel.url else { return }
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            // 文件拷贝 + 同步 zip 打包放到专用后台队列（不占用协作线程池，避免 waitUntilExit 卡住并发任务）
+            Self.exportQueue.async {
+                do {
+                    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                    for src in candidates {
+                        let dst = tmpDir.appendingPathComponent(src.lastPathComponent)
+                        try? FileManager.default.copyItem(at: src, to: dst)
+                    }
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                    let fileNames = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+                    task.arguments = ["-j", dest.path] + fileNames
+                    task.currentDirectoryURL = tmpDir
+                    try task.run()
+                    task.waitUntilExit()
+                    guard task.terminationStatus == 0 else {
+                        throw NSError(domain: "zip", code: Int(task.terminationStatus))
+                    }
+                    try? FileManager.default.removeItem(at: tmpDir)
+                    DispatchQueue.main.async {
+                        self.exportAlert = ExportAlert(message: dest.path)
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpDir)
+                    DispatchQueue.main.async {
+                        self.exportAlert = ExportAlert(message: error.localizedDescription)
+                    }
                 }
             }
         }
     }
-
     // MARK: - 渲染辅助
 
-    static func timeString(_ date: Date) -> String {
+    nonisolated static func timeString(_ date: Date) -> String {
         date.formatted(.dateTime.hour().minute())
     }
 }

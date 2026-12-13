@@ -15,25 +15,49 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
     private var session: URLSession?
     private var tempDir: URL = UpdateDownloader.makeUpdateDirectory()
     private var targetVersion: String = ""
+    static let maxZipSizeBytes: Int64 = 100 * 1024 * 1024
 
     enum DownloadError: LocalizedError {
+        case invalidVersion
+        case httpStatusError(Int)
+        case archiveTooLarge
         case unzipFailed
         case bundleIdMismatch
+        case versionDowngrade
         case appNotFound
 
         var errorDescription: String? {
             switch self {
-            case .unzipFailed: return "解压失败"
-            case .bundleIdMismatch: return "Bundle ID 不匹配"
-            case .appNotFound: return "FUnlock.app 未找到"
+            case .invalidVersion: return t("update_err_invalid_version")
+            case .httpStatusError(let code): return String(format: t("update_err_http_status"), code)
+            case .archiveTooLarge: return t("update_err_archive_too_large")
+            case .unzipFailed: return t("update_err_unzip_failed")
+            case .bundleIdMismatch: return t("update_err_bundle_mismatch")
+            case .versionDowngrade: return t("update_err_version_downgrade")
+            case .appNotFound: return t("update_err_app_not_found")
             }
         }
     }
 
     // MARK: - 纯函数（供单元测试）
 
+    /// 严格校验语义版本号（防止 tag_name 含路径穿越/URL 注入或非数字导致异常）
+    static func isValidVersion(_ version: String) -> Bool {
+        version.range(of: #"^\d+(\.\d+){1,3}$"#, options: .regularExpression) != nil
+    }
+
+    static func makeSafeDownloadURL(version: String) -> URL? {
+        guard isValidVersion(version) else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "github.com"
+        comps.path = "/hahappyfu/FUnlock/releases/download/v\(version)/FUnlock.zip"
+        return comps.url
+    }
+
     static func makeDownloadURL(version: String) -> URL {
-        URL(string: "https://github.com/hahappyfu/FUnlock/releases/download/v\(version)/FUnlock.zip")!
+        makeSafeDownloadURL(version: version)
+            ?? URL(string: "https://github.com/hahappyfu/FUnlock/releases")!
     }
 
     /// 私有临时目录：每次调用独立 UUID，避免固定路径竞态与多用户权限漏洞
@@ -50,10 +74,29 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
         return bundleId.caseInsensitiveCompare(expected) == .orderedSame
     }
 
+    /// 校验解压后 app 的版本号严格高于当前版本（防降级回滚攻击）
+    static func isVersionUpgrade(
+        plistURL: URL,
+        currentVersion: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    ) -> Bool {
+        guard let plist = NSDictionary(contentsOf: plistURL),
+              let downloaded = plist["CFBundleShortVersionString"] as? String,
+              isValidVersion(downloaded) else {
+            return false
+        }
+        guard let currentVersion, isValidVersion(currentVersion) else {
+            return false
+        }
+        return UpdateChecker.compareVersions(downloaded, currentVersion) == .orderedDescending
+    }
+
     func download(version: String) {
         cancel()
+        guard Self.isValidVersion(version), let url = Self.makeSafeDownloadURL(version: version) else {
+            onStateChange?(.failed(DownloadError.invalidVersion.localizedDescription))
+            return
+        }
         targetVersion = version
-        let url = UpdateDownloader.makeDownloadURL(version: version)
 
         // 每次下载使用独立的私有临时目录，杜绝 /tmp 固定路径竞态与多用户权限漏洞
         tempDir = UpdateDownloader.makeUpdateDirectory()
@@ -86,6 +129,14 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            finishSession()
+            try? FileManager.default.removeItem(at: tempDir)
+            DispatchQueue.main.async {
+                self.onStateChange?(.failed(DownloadError.httpStatusError(http.statusCode).localizedDescription))
+            }
+            return
+        }
         // URLSession 会在本回调返回后立即删除临时文件：必须在返回前同步移动。
         let zipPath = tempDir.appendingPathComponent("FUnlock.zip")
         do {
@@ -101,13 +152,20 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
         }
         // 文件已落盘，后续不再需要网络会话
         finishSession()
+        let activeTempDir = tempDir
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: zipPath.path)
+                let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard fileSize > 0, fileSize <= Self.maxZipSizeBytes else {
+                    throw DownloadError.archiveTooLarge
+                }
+
                 // 解压
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-                process.arguments = ["-o", zipPath.path, "-d", tempDir.path]
+                process.arguments = ["-o", zipPath.path, "-d", activeTempDir.path]
                 process.standardOutput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice
                 try process.run()
@@ -117,8 +175,8 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
                     throw DownloadError.unzipFailed
                 }
 
-                // 校验 FUnlock.app 存在且 Bundle ID 正确
-                let appPath = tempDir.appendingPathComponent("FUnlock.app")
+                // 校验 FUnlock.app 存在、Bundle ID 一致且禁止版本降级
+                let appPath = activeTempDir.appendingPathComponent("FUnlock.app")
                 guard FileManager.default.fileExists(atPath: appPath.path) else {
                     throw DownloadError.appNotFound
                 }
@@ -128,6 +186,9 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
                 guard UpdateDownloader.bundleIdMatches(expected: expectedBundleId, plistURL: plistPath) else {
                     throw DownloadError.bundleIdMismatch
                 }
+                guard UpdateDownloader.isVersionUpgrade(plistURL: plistPath) else {
+                    throw DownloadError.versionDowngrade
+                }
 
                 // 清理 zip 文件
                 try? FileManager.default.removeItem(at: zipPath)
@@ -136,7 +197,7 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
                     self.onStateChange?(.completed(appPath))
                 }
             } catch {
-                try? FileManager.default.removeItem(at: self.tempDir)
+                try? FileManager.default.removeItem(at: activeTempDir)
                 DispatchQueue.main.async {
                     self.onStateChange?(.failed(error.localizedDescription))
                 }
@@ -147,6 +208,14 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > Self.maxZipSizeBytes ||
+            (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > Self.maxZipSizeBytes) {
+            cancel()
+            DispatchQueue.main.async { [weak self] in
+                self?.onStateChange?(.failed(DownloadError.archiveTooLarge.localizedDescription))
+            }
+            return
+        }
         guard totalBytesExpectedToWrite > 0 else { return }
         let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         DispatchQueue.main.async { [weak self] in

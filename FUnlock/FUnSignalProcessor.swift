@@ -107,6 +107,7 @@ extension FUn {
         let smoothedSlope: Double
         let lastSignalAnomalous: Bool
         let activeModeActive: Bool
+        let lastRealSampleTime: Date?
     }
 
     func signalSnapshot() -> SignalSnapshot {
@@ -117,7 +118,8 @@ extension FUn {
                 kalmanEstimate: pipeline.kalmanEstimate,
                 smoothedSlope: pipeline.smoothedSlope,
                 lastSignalAnomalous: lastSignalAnomalous,
-                activeModeActive: scheduler.isScheduled(.activePoll)
+                activeModeActive: scheduler.isScheduled(.activePoll),
+                lastRealSampleTime: lastRealSampleTime
             )
         }
     }
@@ -152,8 +154,10 @@ extension FUn {
             scanner.handler.stableCount = 0
             scanner.handler.activePollInterval = 2.0
             scanner.handler.lastEstimatedRSSI = 0
+            scanner.handler.lastReadAt = 0
             pipeline.reset()
             lastRealSampleTime = nil
+            signalStaleReported = false
             effectiveRSSI = -60.0
             displayRSSI = -60.0
             smoothedRSSIValue = -100.0
@@ -172,6 +176,7 @@ extension FUn {
         let lastReceive: Date = lock.withLock {
             lastRealSampleTime = now
             advertisementStaleNotified = false
+            signalStaleReported = false
             // 真实采样说明链路已恢复：清除近场断连衰减冻结
             nearFieldLinkLoss = false
             return lastReceiveTime
@@ -348,10 +353,22 @@ extension FUn {
                     self?.delegate?.updatePresence(presence: true, reason: "close")
                 }
             }
-            // 到位事件走解锁判定链，不节流（解锁禁用时不派发 approach，避免假解锁/假唤醒链）
+            // 到位事件走解锁判定链；重复采样按 1s 节流，避免主线程任务/系统 IPC 泛滥
             if unlockEnabled {
-                Task { @MainActor [weak self] in
-                    self?.delegate?.onDeviceApproached()
+                let shouldDispatchApproach = lock.withLock { () -> Bool in
+                    let now = Date()
+                    if shouldNotifyClose {
+                        lastApproachDispatchTime = now
+                        return true
+                    }
+                    guard now.timeIntervalSince(lastApproachDispatchTime) >= 1.0 else { return false }
+                    lastApproachDispatchTime = now
+                    return true
+                }
+                if shouldDispatchApproach {
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.onDeviceApproached()
+                    }
                 }
             }
             // UI 数字刷新走派发节流去重；presence 翻转瞬间（shouldNotifyClose）强制放行保证及时刷新

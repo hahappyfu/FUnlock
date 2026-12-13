@@ -9,6 +9,8 @@ final class LiveDeadlineScheduler: @unchecked Sendable {
     private let lock = UnfairLock()
     private var table = DeadlineTable()
     private var timer: DispatchSourceTimer?
+    /// 当前 timer 已武装到的截止时间；相同则无需重建/重排
+    private var armedEarliest: Date?
     private let queue: DispatchQueue
     private let nowProvider: @Sendable () -> Date
     private let onFire: @Sendable (DeadlineID, Date) -> Void
@@ -74,6 +76,7 @@ final class LiveDeadlineScheduler: @unchecked Sendable {
             table = DeadlineTable()
             timer?.cancel()
             timer = nil
+            armedEarliest = nil
         }
     }
 
@@ -88,18 +91,43 @@ final class LiveDeadlineScheduler: @unchecked Sendable {
     // MARK: - 内部重装与派发
 
     private func rearmLocked() {
-        timer?.cancel()
-        timer = nil
-        guard let earliest = table.earliest() else { return }
+        guard let earliest = table.earliest() else {
+            // 没有待触发项：停掉 timer 并复位武装状态
+            timer?.cancel()
+            timer = nil
+            armedEarliest = nil
+            return
+        }
+        // 最早截止时间未变时复用已武装的 timer，避免每次 schedule/cancel 都重建 source
+        guard armedEarliest != earliest.date else { return }
 
         let delay = max(0, earliest.date.timeIntervalSince(nowProvider()))
-        let source = DispatchSource.makeTimerSource(queue: queue)
-        source.schedule(deadline: .now() + delay, leeway: .milliseconds(5))
-        source.setEventHandler { [weak self] in
-            self?.handleFire()
+        let source: DispatchSourceTimer
+        let isNew: Bool
+        if let existing = timer {
+            source = existing
+            isNew = false
+        } else {
+            source = DispatchSource.makeTimerSource(queue: queue)
+            source.setEventHandler { [weak self] in
+                self?.handleFire()
+            }
+            timer = source
+            isNew = true
         }
-        timer = source
-        source.resume()
+        // 先 schedule 再 resume：避免新建 DispatchSourceTimer 在武装前立即空触发一次
+        // 分档 leeway：近期截止用更小容差保证解锁时序，远期截止放大容差省电
+        source.schedule(deadline: .now() + delay, leeway: Self.leeway(for: delay))
+        if isNew {
+            source.resume()
+        }
+        armedEarliest = earliest.date
+    }
+
+    private static func leeway(for delay: TimeInterval) -> DispatchTimeInterval {
+        if delay < 2.0 { return .milliseconds(10) }
+        if delay < 15.0 { return .milliseconds(100) }
+        return .seconds(1)
     }
 
     private func handleFire() {
@@ -111,6 +139,8 @@ final class LiveDeadlineScheduler: @unchecked Sendable {
                     return nil
                 }
                 table.cancel(earliest.id)
+                // timer 已触发，武装状态失效，下一轮必须重新 schedule
+                armedEarliest = nil
                 return earliest
             }
             guard let fired else { return }

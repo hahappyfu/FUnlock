@@ -135,7 +135,11 @@ final class DecisionLogger {
         // 隔离保护：若处于 XCTest 测试宿主环境，自动将决策日志隔离到临时目录，防止污染生产 decisions.jsonl
         if NSClassFromString("XCTestCase") != nil {
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("FUnlock-TestDecisions")
-            try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(
+                at: temp,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             return temp
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -232,43 +236,67 @@ final class DecisionLogger {
 
     private nonisolated static func write(_ event: DecisionEvent, latest: [DecisionEvent], to url: URL, maxFileSize: UInt64) {
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         } catch {
             AppLog.error(.app, "decisionLoggerCreateDirectoryFailed", [("error", error.localizedDescription)])
         }
         appendLine(event, to: url)
 
-        // 轮转：超过上限 → 用当前缓冲的最新事件重写文件
-        // stat 失败只跳过本轮轮转（下次写入再试），不影响事件追加
+        // 轮转：超过上限 → 用当前缓冲的最新事件重写文件。
+        // stat 失败只跳过本轮轮转（下次写入再试），不影响事件追加。
         do {
             let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
             if let size = attrs[.size] as? UInt64, size > maxFileSize {
-                try FileManager.default.removeItem(at: url)
+                var rebuilt = Data()
                 for e in latest {
-                    appendLine(e, to: url)
+                    guard let line = encodedLine(e) else { continue }
+                    rebuilt.append(line)
                 }
+                // 原子写：崩溃/断电不会留下半截 JSONL
+                try rebuilt.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
         } catch {
             AppLog.error(.app, "decisionLoggerRotateFailed", [("error", error.localizedDescription)])
         }
     }
 
-    private nonisolated static func appendLine(_ event: DecisionEvent, to url: URL) {
+    /// 串行持久化队列专用，避免每条事件新建 JSONEncoder
+    private nonisolated static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
+        return encoder
+    }()
+
+    private nonisolated static func encodedLine(_ event: DecisionEvent) -> Data? {
         guard var data = try? encoder.encode(event) else {
             AppLog.error(.app, "decisionLoggerEncodeFailed", [("id", "\(event.id)")])
-            return
+            return nil
         }
         data.append(0x0A)
+        return data
+    }
+
+    private nonisolated static func appendLine(_ event: DecisionEvent, to url: URL) {
+        guard let data = encodedLine(event) else { return }
         do {
             if FileManager.default.fileExists(atPath: url.path) {
                 let handle = try FileHandle(forWritingTo: url)
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try handle.close()
+                do {
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
             } else {
-                try data.write(to: url)
+                try data.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
         } catch {
             AppLog.error(.app, "decisionLoggerAppendFailed", [("error", error.localizedDescription)])
@@ -341,14 +369,14 @@ extension DecisionReason {
         case .manualLockActive: return .goToTab("lock")
         case .wifiPaused: return .goToTab("network")
         case .disabled: return .goToTab("basic")
-        case .unlockDisabled: return .goToTab("unlock")
+        case .unlockDisabled: return .goToTab("overview")
         case .stateMachineBlocked: return .resetStateMachine
         case .axRevoked: return .openAccessibilitySettings
         case .noPassword: return .reEnterPassword
         case .keychainColdBoot: return .reEnterPassword
         case .unlockFailed: return .reEnterPassword
         case .passwordMismatch: return .reEnterPassword
-        case .signalBelowLockThreshold: return .goToTab("unlock")
+        case .signalBelowLockThreshold: return .goToTab("overview")
         default: return nil
         }
     }

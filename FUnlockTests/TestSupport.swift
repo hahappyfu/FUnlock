@@ -52,6 +52,8 @@ final class TestBundleGuard: NSObject, XCTestObservation {
     }
 
     func testBundleWillStart(_ testBundle: Bundle) {
+        // 隔离域可能残留上一轮崩溃/中断的脏配置，启动前清空，避免用例间相互污染
+        UserDefaults.standard.removePersistentDomain(forName: "com.fuhahah.Funlock.config.xctest")
         SystemInteractionService.lockActionOverride = {}
     }
 

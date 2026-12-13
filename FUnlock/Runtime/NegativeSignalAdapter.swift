@@ -64,6 +64,10 @@ final class NegativeSignalAdapter {
         self.onHint = onHint
     }
 
+    deinit {
+        pathMonitor?.cancel()
+    }
+
     func start() {
         startNetworkMonitor()
         startAudioOutputMonitor()

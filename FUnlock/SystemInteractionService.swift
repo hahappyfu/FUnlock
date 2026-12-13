@@ -74,6 +74,13 @@ final class SystemInteractionService: Sendable {
     private let syntheticKeyLock = NSLock()
     nonisolated(unsafe) private var lastSyntheticKeyAt: Date = .distantPast
 
+    /// 屏保进程探测 200ms TTL 缓存：isScreenLocked 一次判定会多次调用，
+    /// 且高频信号回调反复触发；避免每次 NSRunningApplication IPC。
+    /// 测试注入 provider 时不走缓存，保证 mock 即时生效。
+    private let screensaverCheckLock = NSLock()
+    nonisolated(unsafe) private var cachedScreenSaverRunning = false
+    nonisolated(unsafe) private var lastScreenSaverCheckAt: Date = .distantPast
+
     func recordSyntheticKeyEvent() {
         syntheticKeyLock.lock()
         lastSyntheticKeyAt = Date()
@@ -152,7 +159,20 @@ final class SystemInteractionService: Sendable {
     /// 会把屏保期间的注入失败误报为解锁成功（失败计数被清零、degraded 保护被绕过）
     private var isScreenSaverRunning: Bool {
         if let provider = Self.screensaverRunningProvider { return provider() }
-        return !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty
+        screensaverCheckLock.lock()
+        let now = Date()
+        if now.timeIntervalSince(lastScreenSaverCheckAt) < 0.2 {
+            let cached = cachedScreenSaverRunning
+            screensaverCheckLock.unlock()
+            return cached
+        }
+        screensaverCheckLock.unlock()
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty
+        screensaverCheckLock.lock()
+        cachedScreenSaverRunning = running
+        lastScreenSaverCheckAt = Date()
+        screensaverCheckLock.unlock()
+        return running
     }
 
     /// 判断 CGSession 字典是否表示屏幕已解锁。
@@ -180,6 +200,12 @@ final class SystemInteractionService: Sendable {
         }
         if let frontmost {
             if frontmost == "com.apple.loginwindow" {
+                if !allowScreensaver {
+                    guard currentSessionDict?["CGSSessionScreenIsLocked"] as? Int == 1 else {
+                        AppLog.error(.unlock, "secureCheckFailed", [("reason", "loginwindowWithoutCGSessionLock")])
+                        return false
+                    }
+                }
                 AppLog.debug(.unlock, "secureCheckPassed", [("frontmost", frontmost)])
                 return true
             }
@@ -298,7 +324,7 @@ final class SystemInteractionService: Sendable {
             AppLog.info(.unlock, "keystrokeInjectionAborted", [("reason", "physicalKeyActive")])
             return false
         }
-        AppLog.info(.unlock, "keystrokeInjectionStart", [("passwordLength", "\(buffer.count)")])
+        AppLog.info(.unlock, "keystrokeInjectionStart")
 
         AppLog.info(.unlock, "keystrokeLevelTry", [("level", "1"), ("tap", "cgSessionEventTap"), ("vk", "0")])
         if injectWithCGEvent(buffer, tap: .cgSessionEventTap, virtualKey: 0, isSecureCheck: isSecureCheck) {
@@ -462,7 +488,7 @@ final class SystemInteractionService: Sendable {
 
     @MainActor
     private func runPreludeAndWait(lengthHint: Int, isSecureCheck: @escaping () -> Bool) async -> Bool {
-        AppLog.info(.unlock, "injectPasswordWithPreludeStart", [("passwordLength", "\(lengthHint)")])
+        AppLog.info(.unlock, "injectPasswordWithPreludeStart")
 
         guard !Task.isCancelled, !isPhysicalKeyActive() else { return false }
 
@@ -564,13 +590,16 @@ final class SystemInteractionService: Sendable {
     // MARK: - Media Control
 
     /// Pause Now Playing if preference enabled. Returns whether it was playing.
-    func checkAndPauseMedia(enabled: Bool, callback: @escaping (Bool) -> Void) {
-        guard enabled else { callback(false); return }
+    func checkAndPauseMedia(enabled: Bool, callback: @escaping @MainActor (Bool) -> Void) {
+        guard enabled else {
+            Task { @MainActor in callback(false) }
+            return
+        }
         MRMediaRemoteGetNowPlayingApplicationIsPlaying(DispatchQueue.main) { playing in
             if playing {
                 MRMediaRemoteSendCommand(MRCommandPause, nil)
             }
-            callback(playing)
+            Task { @MainActor in callback(playing) }
         }
     }
 

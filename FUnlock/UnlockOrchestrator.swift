@@ -155,13 +155,24 @@ final class UnlockOrchestrator {
         }
     }
 
+    enum L1ProbeResult {
+        case unlocked
+        case fallbackToL2
+        case cancelled
+    }
+
     /// 抽取解锁逻辑（被 attemptAutoUnlock 和并行唤醒共用）
     /// P1-4: async 化——注入路径的等待在 @MainActor 上挂起而非阻塞主线程
     func tryUnlock() async {
         timingLog("event=tryUnlockEnter")
-        if await attemptL1NativeWatchProbeIfEligible() {
+        switch await attemptL1NativeWatchProbeIfEligible() {
+        case .unlocked, .cancelled:
             return
+        case .fallbackToL2:
+            break
         }
+        // 取消后不得进入状态机 attemptUnlock 或 Keychain 读取
+        guard !Task.isCancelled else { return }
         if SystemInteractionService.injectPasswordOverride != nil {
             guard let password = guardFetchPassword() else { return }
             await performInjectionAndVerify(password: password)
@@ -173,18 +184,18 @@ final class UnlockOrchestrator {
 
     /// L1 零注入原生手表协同：优先等待 1.2s 让 Apple Watch 完成系统原生解锁，
     /// 成功则零注入收尾；连续 3 次超时自动退化自学习标志并平滑回退 L2。
-    private func attemptL1NativeWatchProbeIfEligible() async -> Bool {
+    private func attemptL1NativeWatchProbeIfEligible() async -> L1ProbeResult {
         let m = manager
         let sys = SystemInteractionService.shared
         guard ConfigStore.shared.bool(forKey: "preferNativeWatchUnlock", default: true),
               m.watchAutoUnlockObserved,
               !m.isKnownIPhoneDevice(m.monitoredDeviceName) else {
-            return false
+            return .fallbackToL2
         }
         guard sys.isScreenLocked(screenState: m.state.screen),
               m.stateMachine.canAttemptUnlock,
               now.timeIntervalSince(m.state.unlockedAt) > 3 else {
-            return false
+            return .fallbackToL2
         }
 
         let timeout = m.l1WaitDurationForTesting ?? EngineReducer.l1TimeoutDuration
@@ -193,18 +204,22 @@ final class UnlockOrchestrator {
         AppLog.info(.unlock, "l1WatchProbeStart", [("timeout", String(format: "%.2fs", timeout))])
 
         while Date() < deadline {
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .cancelled }
             try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .cancelled }
             if sys.isExplicitlyUnlockedSession() {
                 m.l1TimeoutStreak = 0
                 m.lastUnlockTime = now
                 m.fun.refreshProximityGrace()
-                m.stateMachine.handleUnlockSuccess()
+                // 先记录完成时间再 finalize，覆盖慢速分布式通知到达 onUnlock 的窗口
+                self.lastAutoUnlockSuccessTime = self.now
                 m.finalizeAutoUnlockSuccess()
+                m.resumeMediaIfNeeded()
+                ScriptRunner.shared.runScript("unlocked", rssi: m.rssi, deviceName: m.monitoredDeviceName)
+                m.stateMachine.handleUnlockSuccess()
                 recordUnlock(.success, reason: .unlockSuccess, detail: "L1 Apple Watch 原生解锁（零密码注入）")
                 AppLog.info(.unlock, "l1WatchProbeSucceeded", [("injections", "0")])
-                return true
+                return .unlocked
             }
         }
 
@@ -215,7 +230,7 @@ final class UnlockOrchestrator {
             AppLog.info(.unlock, "watchAutoUnlockDecayed", [("reason", "consecutiveTimeouts")])
         }
         AppLog.info(.unlock, "l1WatchProbeTimeout", [("fallback", "L2")])
-        return false
+        return .fallbackToL2
     }
 
     func evaluateUnlockPreconditions(source: String) -> Bool {
@@ -371,6 +386,12 @@ final class UnlockOrchestrator {
             return
         }
         AppLog.info(.unlock, "waitingDualVerification")
+        // 取消后不得再生成验证任务（避免取消的注入仍触发后置副作用）
+        guard !Task.isCancelled else {
+            isAutoUnlocking = false
+            m.stateMachine.transition(to: .active)
+            return
+        }
         // 双保险验证：通知 + CGSession 竞速（withTaskGroup）
         // iMessage / unlock_success / 遥测 / 自定义脚本 必须等验证通过后再执行，避免密码还在输入框就误报解锁
         // 验证任务挂入 unlockTask，cancelPendingTasks 可取消在途验证
@@ -471,7 +492,22 @@ final class UnlockOrchestrator {
                     self.consecutiveUnlockAttempts = 0
                     AppLog.info(.unlock, "dualVerifyTimeoutScreenUnlocked", [("action", "counterReset")])
                     self.recordUnlock(.success, reason: .unlockSuccess)
+                    iMessageNotifier.shared.send(.unlocked(rssi: snap.effectiveRSSI, deviceName: self.manager.monitoredDeviceName))
+                    BarkNotifier.shared.send(.unlocked(rssi: snap.effectiveRSSI, deviceName: self.manager.monitoredDeviceName))
                     self.manager.resumeMediaIfNeeded()
+                    ScriptRunner.shared.logEventIfNeeded("unlock_confirmed", rssi: self.manager.rssi, extraFields: self.unlockEventExtras(result: "success"))
+                    ScriptRunner.shared.runScript("unlocked", rssi: self.manager.rssi, deviceName: self.manager.monitoredDeviceName)
+                    ScriptRunner.shared.logEvent("unlocked", rssi: self.manager.rssi)
+                    TelemetryLogger.shared.log(
+                        event: .autoUnlock, deviceModel: self.manager.monitoredDeviceName,
+                        rawRSSI: self.manager.rssi ?? -100, kalmanRSSI: snap.kalmanEstimate,
+                        effectiveRSSI: snap.effectiveRSSI, slope: snap.smoothedSlope,
+                        isAnomalous: snap.lastSignalAnomalous,
+                        result: "success",
+                        durationMs: self.now.timeIntervalSince(injectStart) * 1000,
+                        injectTime: injectStart,
+                        confirmTime: self.now
+                    )
                     self.manager.stateMachine.handleUnlockSuccess()
                 }
             }

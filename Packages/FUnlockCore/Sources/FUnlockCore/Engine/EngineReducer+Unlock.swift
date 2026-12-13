@@ -92,7 +92,6 @@ extension EngineReducer {
 
         state.selfWakeStartedAt = now
         state.wakePhase = .pending
-        state.screen = .locked(reason: .away)
         let shouldParallelUnlock = !config.wakeWithoutUnlocking && state.effectiveRSSI >= Double(config.unlockRSSI)
         state.unlockPhase = .wakingDisplay(attempt: 0, parallelUnlockScheduled: shouldParallelUnlock)
         state.deadlines.set(.wakeRetry, at: now.addingTimeInterval(0.5))

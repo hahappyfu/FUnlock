@@ -25,7 +25,6 @@
 		AA000020226C1DF200000001 /* FUnlockStateMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000021226C1DF200000001 /* FUnlockStateMachine.swift */; };
 		AA000022226C1DF200000001 /* FUnlockStateMachineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000023226C1DF200000001 /* FUnlockStateMachineTests.swift */; };
 		AB0000012026062500000001 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000022026062500000001 /* OnboardingView.swift */; };
-		AB0000012026062500000004 /* ToastView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000022026062500000004 /* ToastView.swift */; };
 		B200000122784D550017D8B9 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000222784D550017D8B9 /* AboutView.swift */; };
 		B200000522784D550017D8B9 /* FUnlockUtils.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000422784D550017D8B9 /* FUnlockUtils.swift */; };
 		CC000001226C1DF200000001 /* ProfileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000002226C1DF200000001 /* ProfileManager.swift */; };
@@ -52,7 +51,6 @@
 		DV0000020000000100000001 /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DV0000010000000100000001 /* DiagnosticsView.swift */; };
 		MB0000020000000100000001 /* MenuBarPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = MB0000010000000100000001 /* MenuBarPopover.swift */; };
 		FT0000020000000100000001 /* FUnlockTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FT0000010000000100000001 /* FUnlockTheme.swift */; };
-		PC0000020000000100000001 /* PrecisionComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = PC0000010000000100000001 /* PrecisionComponents.swift */; };
 		RR0000020000000100000001 /* RangeRailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0000010000000100000001 /* RangeRailView.swift */; };
 		BV0000020000000100000001 /* BehaviorSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BV0000010000000100000001 /* BehaviorSettingsView.swift */; };
 		SC0000020000000100000001 /* ScenariosSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SC0000010000000100000001 /* ScenariosSettingsView.swift */; };
@@ -104,6 +102,8 @@
 		LP9900020000000100000001 /* LiveSignalProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = LP9900010000000100000001 /* LiveSignalProjection.swift */; };
 		PK0000020000000100000001 /* FUnlockCore in Frameworks */ = {isa = PBXBuildFile; productRef = PK0000010000000100000001 /* FUnlockCore */; };
 		PK0000020000000100000002 /* FUnlockCore in Frameworks */ = {isa = PBXBuildFile; productRef = PK0000010000000100000002 /* FUnlockCore */; };
+		F10000020000000100000001 /* FUnlockUI in Frameworks */ = {isa = PBXBuildFile; productRef = F10000010000000100000001 /* FUnlockUI */; };
+		F10000020000000100000002 /* FUnlockUI in Frameworks */ = {isa = PBXBuildFile; productRef = F10000010000000100000002 /* FUnlockUI */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -146,7 +146,6 @@
 		AA000021226C1DF200000001 /* FUnlockStateMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FUnlockStateMachine.swift; sourceTree = "<group>"; };
 		AA000023226C1DF200000001 /* FUnlockStateMachineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FUnlockStateMachineTests.swift; sourceTree = "<group>"; };
 		AB0000022026062500000001 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
-		AB0000022026062500000004 /* ToastView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastView.swift; sourceTree = "<group>"; };
 		B1EFF91622E010F50010DB0A /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		B200000222784D550017D8B9 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		B200000422784D550017D8B9 /* FUnlockUtils.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FUnlockUtils.swift; sourceTree = "<group>"; };
@@ -165,7 +164,6 @@
 		DV0000010000000100000001 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		MB0000010000000100000001 /* MenuBarPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPopover.swift; sourceTree = "<group>"; };
 		FT0000010000000100000001 /* FUnlockTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FUnlockTheme.swift; sourceTree = "<group>"; };
-		PC0000010000000100000001 /* PrecisionComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrecisionComponents.swift; sourceTree = "<group>"; };
 		RR0000010000000100000001 /* RangeRailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangeRailView.swift; sourceTree = "<group>"; };
 		BV0000010000000100000001 /* BehaviorSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BehaviorSettingsView.swift; sourceTree = "<group>"; };
 		SC0000010000000100000001 /* ScenariosSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScenariosSettingsView.swift; sourceTree = "<group>"; };
@@ -235,6 +233,7 @@
 				3D2CF85B255102B300157996 /* MediaRemote.framework in Frameworks */,
 				WF0000010000000100000003 /* CoreWLAN.framework in Frameworks */,
 				PK0000020000000100000001 /* FUnlockCore in Frameworks */,
+				F10000020000000100000001 /* FUnlockUI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -243,6 +242,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				PK0000020000000100000002 /* FUnlockCore in Frameworks */,
+				F10000020000000100000002 /* FUnlockUI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -273,7 +273,6 @@
 			children = (
 				B200000222784D550017D8B9 /* AboutView.swift */,
 				AB0000022026062500000001 /* OnboardingView.swift */,
-				AB0000022026062500000004 /* ToastView.swift */,
 				AB0000022026062900000002 /* SignalDataStore.swift */,
 				CB0000010000000100000001 /* CoreBridge.swift */,
 				AB0000022026062900000003 /* SecurityService.swift */,
@@ -284,7 +283,6 @@
 				DV0000010000000100000001 /* DiagnosticsView.swift */,
 				MB0000010000000100000001 /* MenuBarPopover.swift */,
 				FT0000010000000100000001 /* FUnlockTheme.swift */,
-				PC0000010000000100000001 /* PrecisionComponents.swift */,
 				RR0000010000000100000001 /* RangeRailView.swift */,
 				BV0000010000000100000001 /* BehaviorSettingsView.swift */,
 				SC0000010000000100000001 /* ScenariosSettingsView.swift */,
@@ -407,6 +405,7 @@
 			name = FUnlock;
 			packageProductDependencies = (
 				PK0000010000000100000001 /* FUnlockCore */,
+				F10000010000000100000001 /* FUnlockUI */,
 			);
 			productName = FUnlock;
 			productReference = 3DD4B650226C1C3200451B7B /* FUnlock.app */;
@@ -427,6 +426,7 @@
 			name = FUnlockTests;
 			packageProductDependencies = (
 				PK0000010000000100000002 /* FUnlockCore */,
+				F10000010000000100000002 /* FUnlockUI */,
 			);
 			productName = FUnlockTests;
 			productReference = AA000010226C1DF200000013 /* FUnlockTests.xctest */;
@@ -478,6 +478,7 @@
 			mainGroup = 3DD4B647226C1C3200451B7B;
 			packageReferences = (
 				PK0000000000000100000001 /* XCLocalSwiftPackageReference "Packages/FUnlockCore" */,
+				F10000000000000100000001 /* XCLocalSwiftPackageReference "Packages/FUnlockUI" */,
 			);
 			productRefGroup = 3DD4B651226C1C3200451B7B /* Products */;
 			projectDirPath = "";
@@ -539,7 +540,6 @@
 				526FFBAB-1B12-449F-9ADB-26685142280A /* UpdateInstaller.swift in Sources */,
 				B200000122784D550017D8B9 /* AboutView.swift in Sources */,
 				AB0000012026062500000001 /* OnboardingView.swift in Sources */,
-				AB0000012026062500000004 /* ToastView.swift in Sources */,
 				AB0000012026062900000002 /* SignalDataStore.swift in Sources */,
 				CB0000020000000100000001 /* CoreBridge.swift in Sources */,
 				AB0000012026062900000003 /* SecurityService.swift in Sources */,
@@ -550,7 +550,6 @@
 				DV0000020000000100000001 /* DiagnosticsView.swift in Sources */,
 				MB0000020000000100000001 /* MenuBarPopover.swift in Sources */,
 				FT0000020000000100000001 /* FUnlockTheme.swift in Sources */,
-				PC0000020000000100000001 /* PrecisionComponents.swift in Sources */,
 				RR0000020000000100000001 /* RangeRailView.swift in Sources */,
 				BV0000020000000100000001 /* BehaviorSettingsView.swift in Sources */,
 				SC0000020000000100000001 /* ScenariosSettingsView.swift in Sources */,
@@ -939,6 +938,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/FUnlockCore;
 		};
+		F10000000000000100000001 /* XCLocalSwiftPackageReference "Packages/FUnlockUI" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/FUnlockUI;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -949,6 +952,14 @@
 		PK0000010000000100000002 /* FUnlockCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = FUnlockCore;
+		};
+		F10000010000000100000001 /* FUnlockUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = FUnlockUI;
+		};
+		F10000010000000100000002 /* FUnlockUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = FUnlockUI;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -2,7 +2,12 @@ import Foundation
 import SwiftUI
 
 func t(_ key: String) -> String {
-    return NSLocalizedString(key, comment: "")
+    let localized = NSLocalizedString(key, comment: "")
+    guard localized == key else { return localized }
+    // 部分语言 .lproj 缺键时 NSLocalizedString 返回原始 key；回退 Base 英文，避免界面裸露 key
+    guard let path = Bundle.main.path(forResource: "Base", ofType: "lproj"),
+          let baseBundle = Bundle(path: path) else { return key }
+    return baseBundle.localizedString(forKey: key, value: key, table: nil)
 }
 
 // MARK: - 日志滚动（防无界增长）
@@ -220,20 +225,32 @@ func timingLog(_ msg: String) {
 
 /// 仅在 timingLogQueue 上调用（句柄独占）。
 private func writeTimingLine(_ line: String, url: URL, directory: URL, maxBytes: UInt64) {
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+    )
 
     // 滚动：超限则归档为 .old 并新建空文件；缓存句柄随之失效
     if LogRotator.rotateIfNeeded(url: url, maxBytes: maxBytes) {
-        timingFileHandle?.closeFile()
+        try? timingFileHandle?.close()
         timingFileHandle = nil
     }
 
     if timingFileHandle == nil || !FileManager.default.fileExists(atPath: url.path) {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
         timingFileHandle = try? FileHandle(forWritingTo: url)
     }
     if let data = line.data(using: .utf8), let fh = timingFileHandle {
-        fh.seekToEndOfFile()
-        fh.write(data)
+        do {
+            try fh.seekToEnd()
+            try fh.write(contentsOf: data)
+        } catch {
+            try? fh.close()
+            timingFileHandle = nil
+        }
     } else {
         try? line.write(to: url, atomically: true, encoding: .utf8)
         timingFileHandle = try? FileHandle(forWritingTo: url)
@@ -248,7 +265,7 @@ func flushTimingLogForTesting() {
 /// 测试支持：重定向时序日志目录 / 调整滚动阈值（nil = 恢复真实路径），并清空句柄缓存与限流状态
 func configureTimingLogForTesting(directory: URL?, maxBytes: UInt64 = LogRotator.defaultMaxBytes) {
     timingLogQueue.sync {
-        timingFileHandle?.closeFile()
+        try? timingFileHandle?.close()
         timingFileHandle = nil
         timingLock.lock()
         timingLogTestDirectory = directory
@@ -258,13 +275,17 @@ func configureTimingLogForTesting(directory: URL?, maxBytes: UInt64 = LogRotator
     }
 }
 
-/// 按设备名推断设备图标（Apple Watch / AirPods / iPad / Mac / iPhone 等）
-func deviceIconName(for deviceName: String) -> String {
-    if deviceName.contains("Watch") { return "applewatch" }
-    if deviceName.contains("AirPods") { return "airpods" }
-    if deviceName.contains("iPad") { return "ipad" }
-    if deviceName.contains("MacBook") || deviceName.contains("Mac") { return "laptopcomputer" }
-    if deviceName.contains("iPhone") { return "iphone" }
+/// 按设备名推断设备图标（Apple Watch / AirPods / iPhone / iPad / Mac 等）。
+/// 大小写不敏感；Watch/AirPods/iPhone/iPad 必须先于 Mac，避免 "Mac's iPhone" 被误判成 Mac。
+func deviceIconName(for deviceName: String?) -> String {
+    guard let raw = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, raw != "No Device" else { return "questionmark.circle" }
+    let name = raw.lowercased()
+    if name.contains("watch") { return "applewatch" }
+    if name.contains("airpods") { return "airpods" }
+    if name.contains("iphone") { return "iphone" }
+    if name.contains("ipad") { return "ipad" }
+    if name.contains("macbook") || name.contains("mac") { return "laptopcomputer" }
     return "iphone"
 }
 

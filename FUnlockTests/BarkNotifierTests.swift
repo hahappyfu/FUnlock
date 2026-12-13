@@ -5,19 +5,38 @@ import XCTest
 
 final class BarkNotifierTests: XCTestCase {
     private var testConfigStore: ConfigStore!
-    private var capturedRequests: [URLRequest] = []
+    private var testSuiteName = ""
+    private let requestsLock = NSLock()
+    private var _capturedRequests: [URLRequest] = []
+    /// 发送回调在 utility 队列追加，测试在主线程读取：加锁取快照，避免数据竞争
+    private var capturedRequests: [URLRequest] {
+        requestsLock.lock()
+        defer { requestsLock.unlock() }
+        return _capturedRequests
+    }
+    private func resetCapturedRequests() {
+        requestsLock.lock()
+        _capturedRequests = []
+        requestsLock.unlock()
+    }
+    private func appendCapturedRequest(_ req: URLRequest) {
+        requestsLock.lock()
+        _capturedRequests.append(req)
+        requestsLock.unlock()
+    }
     private var fakeNow = Date(timeIntervalSince1970: 1_000_000)
 
     override func setUp() {
         super.setUp()
-        testConfigStore = ConfigStore(suiteName: "com.fuhahah.FUnlock.test-bark")
+        testSuiteName = "com.fuhahah.FUnlock.test-bark-\(UUID().uuidString)"
+        testConfigStore = ConfigStore(suiteName: testSuiteName)
         BarkNotifier.shared.configStore = testConfigStore
-        capturedRequests = []
+        resetCapturedRequests()
     }
 
     override func tearDown() {
         // 清理独立测试套件的配置，绝不触碰或删除用户真实偏好
-        testConfigStore.defaults.removePersistentDomain(forName: "com.fuhahah.FUnlock.test-bark")
+        testConfigStore.defaults.removePersistentDomain(forName: testSuiteName)
         BarkNotifier.shared.configStore = .shared
         BarkNotifier.shared.nowProvider = Date.init
         BarkNotifier.shared.requestSender = nil
@@ -36,9 +55,9 @@ final class BarkNotifierTests: XCTestCase {
     }
 
     private func installSender(status: Int = 200) {
-        capturedRequests = []
+        resetCapturedRequests()
         BarkNotifier.shared.requestSender = { [weak self] req in
-            self?.capturedRequests.append(req)
+            self?.appendCapturedRequest(req)
             return (status, Data())
         }
         BarkNotifier.shared.nowProvider = { [weak self] in self?.fakeNow ?? Date() }
@@ -121,7 +140,7 @@ final class BarkNotifierTests: XCTestCase {
         XCTAssertEqual(capturedRequests.count, 1)
         XCTAssertEqual(capturedRequests[0].url?.host, URL(string: BarkNotifier.Defaults.server)?.host)
 
-        capturedRequests.removeAll()
+        resetCapturedRequests()
         BarkNotifier.shared.resetDebounceForTesting()
         testConfigStore.set("https://x.dev/", forKey: "barkNotifyServer")
         BarkNotifier.shared.send(.test)

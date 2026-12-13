@@ -92,6 +92,8 @@ final class FUnManager {
     var screenUnlockVerifyDelay: TimeInterval = 0.4
     /// 锁屏通知复核任务：会话未锁时 0.3s 后复查，onUnlock 可取消
     @ObservationIgnored var screenLockVerifyTask: Task<Void, Never>?
+    /// 屏保启动复核任务：0.3s 后确认屏保确实在运行，避免伪造通知污染状态
+    @ObservationIgnored var screensaverVerifyTask: Task<Void, Never>?
     @ObservationIgnored private var mediaWasPlaying = false
 
     // MARK: - L0 在场保活 / L1 手表原生协同 / 负向快采
@@ -124,10 +126,13 @@ final class FUnManager {
     }
 
     /// 漏收解锁通知自愈：会话已明确解锁但本地仍是陈旧锁定/手动锁态时，对齐为 unlocked。
-    /// 注意：displaySleeping / screensaver 是真实电源/屏保状态，不在此处覆盖。
+    /// 注意：displaySleeping 是真实电源状态，不在此处覆盖；.screensaver 可能来自伪造通知，允许自愈。
     func reconcileUnlockedSessionIfNeeded() {
         let isStaleLockedState: Bool
-        if case .locked = state.screen { isStaleLockedState = true } else { isStaleLockedState = false }
+        switch state.screen {
+        case .locked, .screensaver: isStaleLockedState = true
+        default: isStaleLockedState = false
+        }
         guard isStaleLockedState || state.intent.isManualLockActive else { return }
         guard SystemInteractionService.shared.isExplicitlyUnlockedSession() else { return }
         AppLog.info(.sm, "reconcileUnlockedSession", [("screen", "\(state.screen)")])
@@ -191,7 +196,9 @@ final class FUnManager {
             guard self.state.screen != .unlocked else { return }
             AppLog.error(.lock, "lockVerifyFailed", [("action", "rollbackToUnlocked")])
             self.state.screen = .unlocked
+            self.state.intent = .autoLock
             self.clearSelfLockWindow()
+            self.syncL0KeepAlive()
         }
     }
 
@@ -216,6 +223,8 @@ final class FUnManager {
     /// 自动解锁成功后的统一收尾（双保险两条成功路径共用）：
     /// 清自锁窗口、对齐 screen/intent、消费锁屏期间暂存的改密与告警。
     func finalizeAutoUnlockSuccess() {
+        // 代次推进：使此前排队中的锁屏回读验证失效，避免成功后又被旧验证回滚
+        lockVerificationGeneration &+= 1
         clearSelfLockWindow()
         idleSleepLatched = false
         selfWakeStartedAt = nil
@@ -288,7 +297,7 @@ final class FUnManager {
         l0EngineSnapshot.monitoredUUID = fun.monitoredUUID
         l0EngineSnapshot.monitoredDeviceName = monitoredDeviceName
         l0EngineSnapshot.presence = snap.presence
-        l0EngineSnapshot.effectiveRSSI = snap.effectiveRSSI
+        l0EngineSnapshot.effectiveRSSI = fun.getEffectiveRSSI()
         l0EngineSnapshot.screen = state.screen
         l0EngineSnapshot.systemPower = state.system
         l0EngineSnapshot.intent = state.intent
@@ -300,8 +309,8 @@ final class FUnManager {
             now: now,
             forceRenew: forceRenew
         )
-        if active, let renewAt = l0EngineSnapshot.deadlines[.keepAliveRenew] {
-            fun.scheduler.schedule(.keepAliveRenew, at: renewAt)
+        if active {
+            fun.scheduler.scheduleAfter(.keepAliveRenew, interval: EngineReducer.keepAliveRenewInterval)
         } else {
             fun.scheduler.cancel(.keepAliveRenew)
         }
@@ -349,10 +358,14 @@ final class FUnManager {
     }
 
     deinit {
+        pauseTask?.cancel()
         intrudeCheckTask?.cancel()
         systemWakeTask?.cancel()
         deferredLockTask?.cancel()
         screenLockVerifyTask?.cancel()
+        screensaverVerifyTask?.cancel()
+        downloader.cancel()
+        // negativeSignalAdapter 的 deinit 自行取消 pathMonitor；deinit 非隔离开关不允许调用主线程 stop()
         // orchestrator 随本类释放，其 deinit 负责取消 wakeTask / unlockTask
     }
 
@@ -389,6 +402,7 @@ final class FUnManager {
         temporaryPauseUntil = mode.isTimed ? until : nil
         AppLog.info(.sm, "pauseTemporarily", [("mode", mode.rawValue)])
         schedulePauseExpiry()
+        syncL0KeepAlive()
     }
 
     /// 立即恢复（用户主动）。
@@ -547,6 +561,7 @@ final class FUnManager {
         SystemInteractionService.shared.lockOrSaveScreen(
             useScreensaver: prefs.bool(forKey: "screensaver"),
             sleepDisplayAfter: prefs.bool(forKey: "sleepDisplay"))
+        syncL0KeepAlive()
         scheduleLockVerification()
     }
 
@@ -596,11 +611,15 @@ final class FUnManager {
         ConfigStore.shared.saveDeviceBinding(binding)
         fun.startMonitor(binding: binding)
         monitoredDeviceName = binding.displayName
+        // 设备切换：清空与新设备无关的 L1 观测状态，避免沿用旧表的学习结果
+        watchAutoUnlockObserved = false
+        l1TimeoutStreak = 0
         onRSSIUpdated(rssi: nil, active: false)
         updateConnected(false)
         // 新 binding 已接管身份；旧 UUID 键不保留，避免旧版本/迁移路径误用。
         prefs.removeObject(forKey: "device")
         prefs.removeObject(forKey: "deviceName")
+        syncL0KeepAlive()
     }
 
     func restoreSavedBinding(_ binding: DeviceBinding) {
@@ -615,11 +634,19 @@ final class FUnManager {
     }
 
     func unbindDevice() {
-        // 先取锁内监控的 peripheral 引用，锁外取消连接
+        // 先取锁内监控的 peripheral 引用，锁外取消连接；其余已发现设备一并断开，
+        // 避免解绑后残留陈旧连接继续回调
         let peripheralToCancel = fun.withLockedPeripheral()
+        let otherPeripherals = fun.devices.values.compactMap(\.peripheral)
+            .filter { $0 !== peripheralToCancel }
         if let p = peripheralToCancel {
             fun.centralMgr.cancelPeripheralConnection(p)
         }
+        for p in otherPeripherals {
+            fun.centralMgr.cancelPeripheralConnection(p)
+        }
+        // 清发现的设备缓存，防止解绑后旧 peripheral 复现
+        fun.devices = [:]
         // 先清监控 UUID，再无条件停扫：被动模式下 stopScanning() 会因
         // shouldStopCentralScanOnStopDiscovery()==false 而保留扫描，解绑必须绕开该保护。
         fun.unbindAllState()
@@ -697,7 +724,12 @@ final class FUnManager {
         cancelDeferredLockRecheck()
         screenLockVerifyTask?.cancel()
         screenLockVerifyTask = nil
+        screensaverVerifyTask?.cancel()
+        screensaverVerifyTask = nil
+        pauseTask?.cancel()
+        pauseTask = nil
         intrudeCheckTask?.cancel()
+        downloader.cancel()
     }
 
     // MARK: - 冷却与缓冲检查
@@ -753,18 +785,22 @@ final class FUnManager {
             return
         }
         let alert = NSAlert()
-        alert.messageText = NSLocalizedString("update_ready_title", value: "新版本已准备就绪", comment: "")
-        alert.informativeText = NSLocalizedString("update_ready_info", value: "新版本已下载并验证签名完成，是否立即退出并更新？", comment: "")
-        alert.addButton(withTitle: NSLocalizedString("update_install_now", value: "立即更新", comment: ""))
-        alert.addButton(withTitle: NSLocalizedString("later", value: "稍后", comment: ""))
+        alert.messageText = t("update_ready_title")
+        alert.informativeText = t("update_ready_info")
+        alert.addButton(withTitle: t("update_install_now"))
+        alert.addButton(withTitle: t("later"))
         alert.alertStyle = .informational
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            do {
-                try UpdateInstaller.install(appPath: appPath)
-            } catch {
-                self.updateState = .failed(error.localizedDescription)
+            UpdateInstaller.installAsync(appPath: appPath) { [weak self] result in
+                if case .failure(let error) = result {
+                    self?.updateState = .failed(error.localizedDescription)
+                    try? FileManager.default.removeItem(at: appPath.deletingLastPathComponent())
+                }
             }
+        } else {
+            downloader.cancel()
+            updateState = .idle
         }
     }
 }

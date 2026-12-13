@@ -1,7 +1,8 @@
 // IMSettingsCard.swift
-// 设置页 iMessage 通知卡片：开关 / 收件人校验 / 授权状态 / 测试按钮 + 行内结果
+// 设置页 iMessage 通知配置：原生 Form 控件 + 收件人校验 / 授权状态 / 测试按钮
 
 import SwiftUI
+import FUnlockUI
 
 struct IMSettingsCard: View {
     @AppStorage("iMessageNotify", store: ConfigStore.shared.defaults) private var iMessageNotify = false
@@ -15,7 +16,7 @@ struct IMSettingsCard: View {
         case failure(String)
     }
 
-    /// 授权徽标展示态：仅「测试成功」才显示绿色已授权；
+    /// 授权徽标展示态：仅「测试成功」才显示已授权；
     /// 授权失败显示未授权 + 去授权；其余状态不展示（不再默认谎报已授权）
     enum AuthorizationDisplay: Equatable {
         case authorized
@@ -23,10 +24,11 @@ struct IMSettingsCard: View {
         case hidden
     }
 
-    static func authorizationDisplay(for state: TestState) -> AuthorizationDisplay {
+    nonisolated static func authorizationDisplay(for state: TestState) -> AuthorizationDisplay {
         switch state {
         case .success: return .authorized
-        case .failure(let msg) where msg.contains("授权"): return .unauthorized
+        case .failure(let msg) where msg.contains("授权") || msg.lowercased().contains("authorized"):
+            return .unauthorized
         default: return .hidden
         }
     }
@@ -49,26 +51,16 @@ struct IMSettingsCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-            HStack(spacing: FUnlockTheme.Space.sm) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(t("im_settings_title"), systemImage: "message.fill")
-                        .font(.body)
-                    Text(t("im_settings_desc"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: FUnlockTheme.Space.xs)
-                Toggle("", isOn: $iMessageNotify)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .accessibilityLabel(Text(t("im_settings_title")))
-            }
+        VStack(alignment: .leading, spacing: FUnlockDesign.Space.sm) {
+            SettingToggleRow(
+                title: t("im_settings_title"),
+                subtitle: t("im_settings_desc"),
+                isOn: $iMessageNotify
+            )
 
             if iMessageNotify {
                 recipientRow
                 authorizationRow
-                Divider()
                 testRow
                 if !testStateMessage.isEmpty {
                     Text(testStateMessage)
@@ -83,50 +75,47 @@ struct IMSettingsCard: View {
 
     private var recipientRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                Text(t("im_recipient_label"))
-                    .font(.body)
+            LabeledContent(t("im_recipient_label")) {
                 TextField(t("im_recipient_placeholder"), text: $recipient)
-                    .font(.body)
                     .textFieldStyle(.roundedBorder)
+                    .onSubmit { recipient = normalizedRecipient }
+                    .onChange(of: recipient) { _, _ in
+                        // 编辑后旧的测试结果不再可信
+                        if case .idle = testState {} else { testState = .idle }
+                    }
             }
             if !recipient.isEmpty && !recipientValid {
                 Text(t("im_recipient_invalid"))
                     .font(.caption)
-                    .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                    .foregroundStyle(UITone.danger.textColor)
             }
         }
     }
 
+    @ViewBuilder
     private var authorizationRow: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
-            switch Self.authorizationDisplay(for: testState) {
-            case .unauthorized:
+        switch Self.authorizationDisplay(for: testState) {
+        case .unauthorized:
+            HStack(spacing: FUnlockDesign.Space.xs) {
                 Text(t("im_unauthorized"))
                     .font(.caption)
-                    .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                    .foregroundStyle(UITone.danger.textColor)
                 Spacer(minLength: 0)
                 Button(t("im_go_authorize")) { openAutomationSettings() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-            case .authorized:
-                Text(t("im_authorized"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(FUnlockTheme.State.safeText.color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(FUnlockTheme.State.safeFill.color.opacity(0.12)))
-                    .overlay(Capsule().strokeBorder(FUnlockTheme.State.safeFill.color.opacity(0.28),
-                                                    lineWidth: 1))
-                Spacer(minLength: 0)
-            case .hidden:
-                EmptyView()
             }
+        case .authorized:
+            Label(t("im_authorized"), systemImage: "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(FUnlockDesign.Text.secondary)
+        case .hidden:
+            EmptyView()
         }
     }
 
     private var testRow: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
+        HStack(spacing: FUnlockDesign.Space.xs) {
             Button(t("im_send_test")) { runTest() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -148,9 +137,9 @@ struct IMSettingsCard: View {
 
     private var testStateColor: Color {
         switch testState {
-        case .success: return FUnlockTheme.State.safeText.color
-        case .failure: return FUnlockTheme.State.dangerText.color
-        case .idle: return FUnlockTheme.Text.secondary.color
+        case .success: return UITone.safe.textColor
+        case .failure: return UITone.danger.textColor
+        case .idle: return FUnlockDesign.Text.secondary
         }
     }
 

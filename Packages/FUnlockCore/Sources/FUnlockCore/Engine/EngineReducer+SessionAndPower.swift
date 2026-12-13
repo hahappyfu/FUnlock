@@ -61,10 +61,13 @@ extension EngineReducer {
         effects: inout [EngineEffect]
     ) {
         let isSelfWake = state.selfWakeStartedAt != nil
+        state.selfWakeStartedAt = nil
         state.wakePhase = .succeeded
         state.deadlines.cancel(.wakeRetry)
+        effects.append(.releaseWakeAssertion)
         if state.screen == .displaySleeping {
-            state.screen = systemLocked ? .locked(reason: .away) : .unlocked
+            let reason: ScreenState.LockReason = state.intent.isManualLockActive ? .manual : .away
+            state.screen = systemLocked ? .locked(reason: reason) : .unlocked
         }
         if case .wakingDisplay(_, let parallelScheduled) = state.unlockPhase {
             state.unlockPhase = (parallelScheduled && state.deadlines[.unlockDelay] != nil) ? .waitingDelay : .idle
@@ -183,11 +186,6 @@ extension EngineReducer {
         state.deadlines.cancel(.lockVerify)
         state.selfLockWindowDeadline = nil
         state.screen = .unlocked
-        state.intent = .autoLock
-        state.idleSleepLatched = false
-        state.lastUnlockAt = now
-        state.lastProximityAt = now
-        state.consecutiveFailures = 0
         handleSessionUnlockedLearningAndAccounting(
             state: &state,
             idleSeconds: idleSeconds,
@@ -195,6 +193,11 @@ extension EngineReducer {
             now: now,
             effects: &effects
         )
+        state.intent = .autoLock
+        state.idleSleepLatched = false
+        state.lastUnlockAt = now
+        state.lastProximityAt = now
+        state.consecutiveFailures = 0
         if state.unlockPhase != .injecting {
             state.unlockPhase = .idle
         }

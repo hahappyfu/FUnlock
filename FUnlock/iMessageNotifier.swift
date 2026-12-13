@@ -59,7 +59,9 @@ final class iMessageNotifier: @unchecked Sendable {
     /// 防抖按事件类型（lock/unlock/test）各 30 秒。
     func send(_ event: IMEvent) {
         guard enabled else { return }
-        guard let recipient = recipient, !recipient.isEmpty else { return }
+        guard let rawRecipient = recipient else { return }
+        let recipient = IMMessageComposer.normalizeRecipient(rawRecipient)
+        guard !recipient.isEmpty else { return }
 
         let typeKey: String
         switch event {
@@ -100,7 +102,14 @@ final class iMessageNotifier: @unchecked Sendable {
             }
             return
         }
-        guard let recipient = recipient, !recipient.isEmpty else {
+        guard let rawRecipient = recipient else {
+            Task { @MainActor in
+                completion(.failure(iMessageNotifier.SendError(message: "收件人为空，请先填写 iMessage 收件人")))
+            }
+            return
+        }
+        let recipient = IMMessageComposer.normalizeRecipient(rawRecipient)
+        guard !recipient.isEmpty else {
             Task { @MainActor in
                 completion(.failure(iMessageNotifier.SendError(message: "收件人为空，请先填写 iMessage 收件人")))
             }
@@ -158,15 +167,34 @@ final class iMessageNotifier: @unchecked Sendable {
         """
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", script]
+        // 经 stdin 传入脚本（"-"），不在进程 argv 暴露收件人与消息内容
+        task.arguments = ["-"]
+        let inputPipe = Pipe()
         let pipe = Pipe()
+        task.standardInput = inputPipe
         task.standardOutput = pipe
         task.standardError = pipe
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
         do {
             try task.run()
-            // 先读尽管道再等待退出：输出超过管道缓冲区时 waitUntilExit 会死锁
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
+            if let scriptData = script.data(using: .utf8) {
+                try inputPipe.fileHandleForWriting.write(contentsOf: scriptData)
+            }
+            try inputPipe.fileHandleForWriting.close()
+            var data = Data()
+            let drainGroup = DispatchGroup()
+            drainGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                data = pipe.fileHandleForReading.readDataToEndOfFile()
+                drainGroup.leave()
+            }
+            if done.wait(timeout: .now() + 10) == .timedOut {
+                task.terminate()
+                _ = drainGroup.wait(timeout: .now() + 2)
+                return "发送超时：Messages 未在 10 秒内响应"
+            }
+            _ = drainGroup.wait(timeout: .now() + 2)
             let output = String(data: data, encoding: .utf8) ?? ""
             if task.terminationStatus == 0 { return nil }
             return Self.parseScriptError(output: output)

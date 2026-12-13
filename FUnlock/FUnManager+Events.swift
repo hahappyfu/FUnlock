@@ -64,6 +64,7 @@ extension FUnManager {
     }
 
     func onSystemSleep() {
+        fun.markSystemSleep()
         AppLog.info(.sm, "systemSleep")
         recordSystem(.systemSleep)
         state.system = .sleeping
@@ -95,6 +96,8 @@ extension FUnManager {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self, self.systemWakeGeneration == generation else { return }
             guard self.state.system == .sleeping else { return }
+            // 睡眠前残留的 presence 不得在唤醒后直接放行解锁：无睡眠后新鲜样本则先失效
+            self.fun.invalidateStalePresenceOnWake()
             // 恢复菜单栏 agent 形态（配对 onSystemSleep 的临时 regular，见该处注释）
             NSApp.setActivationPolicy(.accessory)
             self.state.system = .awake
@@ -111,7 +114,7 @@ extension FUnManager {
     /// 独立 screensDidWake 观察者已合并），程序自唤醒不会再触发本方法
     func onUserIntervention() {
         AppLog.info(.sm, "userIntervention", [("action", "forceResetToActive")])
-        stateMachine.resetToActive(clearFailures: false)
+        stateMachine.forceActivePreservingFailures()
         orchestrator.cancelPendingTasks()
     }
 
@@ -140,6 +143,9 @@ extension FUnManager {
 
     /// 锁定通知确认（或延迟复核确认）后真正落库的解锁处理
     private func completeUnlockNotification() {
+        lockVerificationGeneration &+= 1
+        // 已处于解锁且非手动锁态：重复/伪造的 screenIsUnlocked 通知不得再次触发自动化与入侵脚本
+        let wasAlreadyUnlocked = state.screen == .unlocked && !state.intent.isManualLockActive
         cancelDeferredLockRecheck()
         clearSelfLockWindow()
         idleSleepLatched = false
@@ -169,7 +175,9 @@ extension FUnManager {
         // 改用带 4s 完成窗口的判定，避免合法自动解锁被误判
         if !orchestrator.isAutoUnlockingOrRecentlyCompleted {
             recordUser(.userUnlocked)
-            handleUnlockAutomation()
+            if !wasAlreadyUnlocked {
+                handleUnlockAutomation()
+            }
         }
         // 状态机：用户解锁成功 → 重置为 active（退出降级/冷却）
         // 本方法已在 @MainActor 上执行，同步调用即可，无需再包一层 Task
@@ -184,30 +192,32 @@ extension FUnManager {
         // 锁屏期间被延迟的告警在解锁后统一展示
         SystemInteractionService.shared.flushPendingAlerts()
 
-        // 2 秒后检查是否为入侵（非 FUn 自动解锁）
-        // Task 是逃逸闭包，内部再读 isAutoUnlocking 会拿到 2 秒后的值，
-        // 因此必须在启动 Task 前同步捕获快照
-        // P1-2: 同上，改用带 4s 完成窗口的判定
-        let wasFUnUnlock = orchestrator.isAutoUnlockingOrRecentlyCompleted
-        // P1-2: 设备在场判定同样在 Task 前捕获——2 秒后信号可能已变化，
-        // 用解锁瞬间的快照判断授权设备是否在场，防止设备在场的合法手动解锁被误报
-        let snap = fun.signalSnapshot()
-        let isDevicePresent = rssi != nil && (snap.presence || snap.effectiveRSSI >= Double(fun.unlockRSSI))
-        intrudeCheckTask?.cancel()
-        intrudeCheckTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            guard let self else { return }
-            if !wasFUnUnlock {
-                // 入侵 = 手动输密码解锁且授权设备不在场（手表在另一房间/无信号）
-                if !isDevicePresent && self.fun.unlockRSSI != FUn.UNLOCK_DISABLED {
-                    ScriptRunner.shared.runScript("intruded", rssi: self.rssi, deviceName: self.monitoredDeviceName)
-                    ScriptRunner.shared.logEvent("intruded", rssi: self.rssi)
-                    AutomationActionRunner.shared.run(event: "intruded")
+        // 2 秒后检查是否为入侵（非 FUn 自动解锁）；重复解锁通知不重复调度
+        if !wasAlreadyUnlocked {
+            // Task 是逃逸闭包，内部再读 isAutoUnlocking 会拿到 2 秒后的值，
+            // 因此必须在启动 Task 前同步捕获快照
+            // P1-2: 同上，改用带 4s 完成窗口的判定
+            let wasFUnUnlock = orchestrator.isAutoUnlockingOrRecentlyCompleted
+            // P1-2: 设备在场判定同样在 Task 前捕获——2 秒后信号可能已变化，
+            // 用解锁瞬间的快照判断授权设备是否在场，防止设备在场的合法手动解锁被误报
+            let snap = fun.signalSnapshot()
+            let isDevicePresent = rssi != nil && (snap.presence || snap.effectiveRSSI >= Double(fun.unlockRSSI))
+            intrudeCheckTask?.cancel()
+            intrudeCheckTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                guard let self else { return }
+                if !wasFUnUnlock {
+                    // 入侵 = 手动输密码解锁且授权设备不在场（手表在另一房间/无信号）
+                    if !isDevicePresent && self.fun.unlockRSSI != FUn.UNLOCK_DISABLED {
+                        ScriptRunner.shared.runScript("intruded", rssi: self.rssi, deviceName: self.monitoredDeviceName)
+                        ScriptRunner.shared.logEvent("intruded", rssi: self.rssi)
+                        AutomationActionRunner.shared.run(event: "intruded")
+                    }
+                    self.resumeMediaIfNeeded()
                 }
-                self.resumeMediaIfNeeded()
+                self.checkUpdate()
             }
-            self.checkUpdate()
         }
     }
 
@@ -222,6 +232,18 @@ extension FUnManager {
         state.screen = .screensaver
         AudioMuteController.shared.muteOnLockIfNeeded()
         handlePauseOnLockTransition()
+        syncL0KeepAlive()
+        // 屏保通知可能被伪造：非测试环境或测试注入了屏保 provider 时，0.3s 后复核会话是否实际未锁
+        screensaverVerifyTask?.cancel()
+        if NSClassFromString("XCTestCase") == nil || SystemInteractionService.screensaverRunningProvider != nil {
+            screensaverVerifyTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.state.screen == .screensaver else { return }
+                guard SystemInteractionService.shared.isExplicitlyUnlockedSession() else { return }
+                self.reconcileUnlockedSessionIfNeeded()
+            }
+        }
     }
 
     func onScreensaverStop() {
@@ -232,6 +254,7 @@ extension FUnManager {
             state.screen = .locked(reason: reason)
             state.unlockedAt = Date(timeIntervalSince1970: 0)  // 重置解锁时间，允许新的解锁
         }
+        syncL0KeepAlive()
     }
 
     /// 系统原生锁屏通知（Apple 菜单 → Lock Screen，或快捷键）
@@ -284,6 +307,7 @@ extension FUnManager {
         if !isSelfLock { recordUser(.userLocked) }
         AudioMuteController.shared.muteOnLockIfNeeded()
         handlePauseOnLockTransition()
+        syncL0KeepAlive()
     }
 
     // MARK: - FUn 设备事件
@@ -306,7 +330,8 @@ extension FUnManager {
         guard state.screen == .unlocked else { return false }
         let snap = fun.signalSnapshot()
         guard !snap.presence else { return false }
-        guard snap.effectiveRSSI < Double(resolvedLockThresholdValue()) else { return false }
+        // 读衰减后的有效 RSSI：真实离场后衰减触发仍应完成补锁（CORE-P1-6）
+        guard fun.getEffectiveRSSI() < Double(resolvedLockThresholdValue()) else { return false }
         guard !fun.isWithinLockGracePeriod() else { return false }
         return true
     }
@@ -329,8 +354,18 @@ extension FUnManager {
         cancelDeferredLockRecheck()
         deferredLockGeneration &+= 1
         let generation = deferredLockGeneration
-        let interval = max(0.01, trustedWiFiRecheckInterval)
+        let baseInterval = max(0.01, trustedWiFiRecheckInterval)
+        // 事件驱动为主：SSID 真正变化时立即补锁；低频退避轮询仅兜底漏事件
+        let observerToken = WiFiMonitor.shared.addSSIDChangeObserver { [weak self] ssid in
+            guard let self, self.deferredLockGeneration == generation else { return }
+            guard ssid != targetSSID else { return }
+            self.deferredLockTask?.cancel()
+            self.deferredLockTask = nil
+            self.onDeviceLeft(reason: reason)
+        }
         deferredLockTask = Task { @MainActor [weak self] in
+            defer { WiFiMonitor.shared.removeSSIDChangeObserver(observerToken) }
+            var interval = baseInterval
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.deferredLockGeneration == generation else { return }
@@ -343,12 +378,16 @@ extension FUnManager {
                     self.onDeviceLeft(reason: reason)
                     return
                 }
+                // 指数退避到 60s：长时间停留在安全 Wi-Fi 时不再每 10s 唤醒
+                interval = min(interval * 2, 60)
             }
         }
     }
 
     func onDeviceApproached() {
         reconcileUnlockedSessionIfNeeded()
+        // 手动锁屏中：靠近事件无解锁语义，先于日志/清通知 IPC 早退
+        guard !state.intent.isManualLockActive else { return }
         cancelDeferredLockRecheck()
         // 已解锁且系统会话确认未锁：靠近事件无任何事可做，直接早退（省掉快轮询高频派发）
         if state.screen == .unlocked && !SystemInteractionService.shared.isSystemSessionLocked() {
@@ -360,6 +399,9 @@ extension FUnManager {
         guard enabled else { return }
         guard fun.unlockRSSI != FUn.UNLOCK_DISABLED else { return }
         let smoothed = snap.effectiveRSSI
+        let wakeWithoutUnlocking = prefs.bool(forKey: "wakeWithoutUnlocking")
+        // 仅唤醒模式且显示器未休眠：解锁无意义，避免每样本刷日志与无用 IPC
+        guard !(wakeWithoutUnlocking && state.screen != .displaySleeping) else { return }
         AppLog.info(.lock, "deviceApproached", [
             ("screen", "\(state.screen)"),
             ("eff", String(format: "%.1f", smoothed)),
@@ -372,7 +414,23 @@ extension FUnManager {
         // 清除锁屏通知
         SystemInteractionService.shared.clearLockNotification()
 
+        // 显示器休眠 + 已达标 + 在场：直接走 attemptAutoUnlock 的并行唤醒路径
+        // （内部同步 startWakeRetry + 0.8s 延迟解锁，避免先把 screen 改成 locked 破坏并行判定）
+        if state.screen == .displaySleeping
+            && snap.presence
+            && smoothed >= Double(fun.unlockRSSI)
+            && !wakeWithoutUnlocking
+            && !state.intent.isManualLockActive
+            && state.system == .awake
+            && !idleSleepLatched
+            && prefs.bool(forKey: "wakeOnProximity")
+            && !orchestrator.displayWakeRequested {
+            orchestrator.attemptAutoUnlock()
+            return
+        }
+
         // 阶梯唤醒：平滑信号达到 preWakeThreshold（-60dBm）时唤醒显示器（受手动锁 / 系统休眠 / idleSleepLatched 保护）
+        // 仅预热区或 presence == false 走独立 startWakeRetry；达标并行场景已在上方早退
         if state.screen == .displaySleeping
             && !state.intent.isManualLockActive
             && state.system == .awake
@@ -386,7 +444,7 @@ extension FUnManager {
         }
 
         // 到位解锁：平滑信号达到解锁阈值 unlockRSSI 才尝试解锁（-70~-60 为预热带，只唤醒不解锁）
-        if smoothed >= Double(fun.unlockRSSI) {
+        if smoothed >= Double(fun.unlockRSSI), !wakeWithoutUnlocking {
             orchestrator.attemptAutoUnlock()
         }
     }
@@ -479,9 +537,11 @@ extension FUnManager {
     }
 
     func onRSSIUpdated(rssi: Int?, active: Bool) {
+        // 同值重复派发：跳过投影/UI 同步与预唤醒评估（高频轮询下多数是重复值）
+        guard self.rssi != rssi else { return }
         self.rssi = rssi
         syncL0KeepAlive()
-        StatusProjection.shared.sync(from: self)
+        // StatusProjection.sync 已由 AppDelegate.updateStatusBarIcon（每次 updateRSSI 必调）承载，此处去重
         LiveSignalProjection.shared.ingestRSSI(rssi, smoothed: fun.currentSmoothedRSSI, store: nil)
 
         // 预备唤醒：平滑 RSSI >= preWakeThreshold 时唤醒显示器（不等到解锁阈值，受手动锁 / 系统休眠 / idleSleepLatched 保护）

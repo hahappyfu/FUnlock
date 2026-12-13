@@ -165,10 +165,15 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         return recordConnectFailureAndMaybeDowngrade(scanner)
     }
 
-    func handleConnectionTimeout() {
+    func handleConnectionTimeout(scheduledAt: Date) {
         guard let scanner else { return }
         scanner.queue.async { [weak self] in
             guard let self, let scanner = self.scanner else { return }
+            // 旧 fire 校验：连接超时已被重排时忽略本次
+            if let next = scanner.host?.scheduler.scheduledDate(for: .peripheralConnectTimeout),
+               next > scheduledAt.addingTimeInterval(0.01) {
+                return
+            }
             let p = self.lock.withLock { scanner.monitoredPeripheral }
             if let p, p.state == .connecting {
                 AppLog.error(.ble, "connectionTimeout", [("id", "\(p.identifier)")])
@@ -280,7 +285,9 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
                 passiveFallbackActive = false
                 lastConnectFailureAt = .distantPast
             }
-            return (scanner.scanMode, isMonitored && !scanner.passiveMode)
+            return (scanner.scanMode,
+                    isMonitored && !scanner.passiveMode
+                        && scanner.monitoredBinding?.transport != .advertisementOnly)
         }
         if shouldDiscover {
             peripheral.discoverServices([BLEUUIDs.deviceInformation])
@@ -288,8 +295,11 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         if shouldActivate {
             AppLog.info(.ble, "connected", [("id", "\(peripheral.identifier)")])
             scanner.host?.scheduler.cancel(.peripheralConnectTimeout)
-            // 优化 4：主动模式已连接，停掉全局扫描
-            scanner.centralMgr.stopScan()
+            lock.withLock { lastReadAt = Date().timeIntervalSince1970 }
+            // 主动模式已连接：仅在非发现模式下停掉全局扫描（发现模式仍要继续找其他设备）
+            if !shouldDiscover {
+                scanner.centralMgr.stopScan()
+            }
             peripheral.readRSSI()
         }
     }
@@ -339,6 +349,7 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
         let shouldProcess: Bool = lock.withLock {
             let connectionUUID = scanner.monitoredBinding?.connectionUUID ?? scanner.monitoredUUID
             guard peripheral.identifier == scanner.monitoredUUID || peripheral.identifier == connectionUUID else { return false }
+            guard !scanner.passiveMode, scanner.monitoredBinding?.transport != .advertisementOnly else { return false }
             if scanner.monitoredPeripheral == nil { scanner.monitoredPeripheral = peripheral }
             return true
         }
@@ -438,19 +449,21 @@ final class BLEPeripheralHandler: NSObject, CBPeripheralDelegate, @unchecked Sen
                 let deviceId = peripheral.identifier
                 // Device 字段修改与 monitoredPeripheral 比较统一在锁内完成
                 // （修复锁外写/锁内读竞态）；快照派发在锁外（锁内已转纯值）
-                let changed: Bool = lock.withLock {
-                    guard let device = scanner.devices[deviceId] else { return false }
+                let (changed, shouldCancelConnection): (Bool, Bool) = lock.withLock {
+                    guard let device = scanner.devices[deviceId] else { return (false, false) }
                     if characteristic.uuid == BLEUUIDs.manufacturerName {
                         device.manufacture = s
                     }
                     if characteristic.uuid == BLEUUIDs.modelName {
                         device.model = s
                     }
-                    if device.model != nil && device.manufacture != nil
-                        && device.peripheral?.identifier != scanner.monitoredPeripheral?.identifier {
-                        scanner.centralMgr.cancelPeripheralConnection(peripheral)
-                    }
-                    return true
+                    let shouldCancel = device.model != nil && device.manufacture != nil
+                        && device.peripheral?.identifier != scanner.monitoredPeripheral?.identifier
+                    return (true, shouldCancel)
+                }
+                if shouldCancelConnection {
+                    // CoreBluetooth 调用移到锁外，避免持锁期间触发同步回调
+                    scanner.centralMgr.cancelPeripheralConnection(peripheral)
                 }
                 guard changed else { return }
                 // 闭包只捕获 peripheral.identifier（Sendable），快照在锁内按 id 生成

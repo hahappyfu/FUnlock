@@ -48,12 +48,19 @@ extension UnlockOrchestrator {
         AppLog.debug(.unlock, "autoUnlockAttempt", [("presence", "\(snap.presence)"), ("screen", "\(m.state.screen)"), ("wakeWO", "\(m.prefs.bool(forKey: "wakeWithoutUnlocking"))")])
         guard snap.presence else { AppLog.info(.unlock, "unlockSkip", [("reason", "noPresence")]); timingLog("event=unlockSkip reason=noPresence"); recordUnlock(reason: .noPresence); return }
         guard m.fun.unlockRSSI != FUn.UNLOCK_DISABLED else { AppLog.info(.unlock, "unlockSkip", [("reason", "unlockDisabled")]); timingLog("event=unlockSkip reason=unlockDisabled"); recordUnlock(reason: .unlockDisabled); return }
-        // 信号门控：唤醒路径（onSystemWake/onDisplayWake/startWakeRetry）的 presence 可能残留为 true，
-        // 与 onDeviceApproached 的到位门控保持一致，信号不足（如已衰减）时拒绝解锁
-        guard snap.effectiveRSSI >= Double(m.fun.unlockRSSI) else {
-            AppLog.info(.unlock, "unlockSkip", [("reason", "signalBelowThreshold"), ("rssi", String(format: "%.1f", snap.effectiveRSSI)), ("threshold", "\(m.fun.unlockRSSI)")])
-            timingLog("event=unlockSkip reason=signalBelowThreshold rssi=\(String(format: "%.1f", snap.effectiveRSSI)) unlock=\(m.fun.unlockRSSI)")
-            recordUnlock(reason: .signalBelowThreshold, detail: "信号 \(String(format: "%.1f", snap.effectiveRSSI)) dBm 低于解锁阈值 \(m.fun.unlockRSSI) dBm")
+        // 睡眠唤醒后必须等到新鲜信号样本再解锁，避免用睡眠前的陈旧 presence 误判
+        if m.state.system == .awake && m.fun.isWaitingForPostSleepSample {
+            AppLog.info(.unlock, "unlockSkip", [("reason", "signalBelowThreshold"), ("detail", "waitingForPostSleepSample")])
+            timingLog("event=unlockSkip reason=waitingForPostSleepSample")
+            recordUnlock(reason: .signalBelowThreshold, detail: "等待睡眠后首次新鲜信号样本")
+            return
+        }
+        // 信号门控：使用衰减后的有效 RSSI（presence 可能残留为 true）
+        let decayedRSSI = m.fun.getEffectiveRSSI()
+        guard decayedRSSI >= Double(m.fun.unlockRSSI) else {
+            AppLog.info(.unlock, "unlockSkip", [("reason", "signalBelowThreshold"), ("rssi", String(format: "%.1f", decayedRSSI)), ("threshold", "\(m.fun.unlockRSSI)")])
+            timingLog("event=unlockSkip reason=signalBelowThreshold rssi=\(String(format: "%.1f", decayedRSSI)) unlock=\(m.fun.unlockRSSI)")
+            recordUnlock(reason: .signalBelowThreshold, detail: "信号 \(String(format: "%.1f", decayedRSSI)) dBm 低于解锁阈值 \(m.fun.unlockRSSI) dBm")
             return
         }
         // 状态机门控：degraded、注入在途或失败冷却期间拒绝解锁
@@ -94,7 +101,7 @@ extension UnlockOrchestrator {
                 }
                 if let currentSSID, currentSSID == targetSSID {
                     AppLog.info(.unlock, "unlockSkip", [("reason", "wifiPaused"), ("ssid", targetSSID)])
-                    recordUnlock(reason: .wifiPaused, detail: "WiFi '\(targetSSID)'")
+                    recordUnlock(reason: .wifiPaused)
                     return
                 }
             }
@@ -116,7 +123,7 @@ extension UnlockOrchestrator {
             m.selfWakeStartedAt = now
             startWakeRetry()
             // 到位解锁：平滑信号达到解锁阈值 unlockRSSI 时才并行解锁
-            if snap.effectiveRSSI >= Double(m.fun.unlockRSSI) {
+            if decayedRSSI >= Double(m.fun.unlockRSSI) {
                 guard !hasPendingUnlockTask else {
                     AppLog.info(.unlock, "unlockTaskAlreadyPending", [("branch", "parallelWake")])
                     return
@@ -174,6 +181,7 @@ extension UnlockOrchestrator {
     // MARK: - 显示器唤醒重试 (async/await 替代 Timer)
 
     func startWakeRetry() {
+        manager.orchestrator.displayWakeRequested = true
         manager.state.wake = .pending
         let lockReason: ScreenState.LockReason = (manager.state.intent.isManualLockActive || manager.state.screen == .locked(reason: .manual))
             ? .manual
@@ -208,6 +216,10 @@ extension UnlockOrchestrator {
                 }
             }
             self.manager.state.wake = .failed
+            // 10 次重试仍未点亮：回退屏幕态，避免永久停在 .locked 阻挡后续唤醒路径
+            if !SystemInteractionService.shared.isDisplayPoweredOn() {
+                self.manager.state.screen = .displaySleeping
+            }
             timingLog("event=wakeFailed retries=10")
             // 唤醒失败时不发起自动解锁，防止对黑屏盲打密码并消耗失败配额
         }

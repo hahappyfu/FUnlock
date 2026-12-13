@@ -1,7 +1,8 @@
 // CalibrationWizardView.swift
-// 空间校准向导：SheetScaffold + FUnlockCard 换装，5 步流程与阈值计算保持不变
+// 空间校准向导：ModalSheetScaffold + 原生 macOS 控件，5 步流程与阈值计算保持不变
 
 import SwiftUI
+import FUnlockUI
 
 struct CalibrationWizardView: View {
     var manager: FUnManager
@@ -19,20 +20,28 @@ struct CalibrationWizardView: View {
     @State private var errorMessage = ""          // 采样失败提示（如"未检测到信号"）
 
     var body: some View {
-        SheetScaffold(title: t("calibration_header"), onClose: cancelAndClose) {
-            VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
+        ModalSheetScaffold(
+            title: t("calibration_header"),
+            closeAccessibilityLabel: t("sheet_close"),
+            onClose: cancelAndClose
+        ) {
+            Group {
                 switch step {
-                case 0: welcomeCard
-                case 1: unlockCountdownCard
-                case 2: unlockSamplingCard
-                case 3: lockCountdownCard
-                case 4: lockSamplingCard
-                case 5: resultCard
+                case 0: welcomeContent
+                case 1: unlockCountdownContent
+                case 2: unlockSamplingContent
+                case 3: lockCountdownContent
+                case 4: lockSamplingContent
+                case 5: resultContent
                 default: EmptyView()
                 }
             }
+            .padding(FUnlockDesign.Space.lg)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } footer: {
+            footerButtons
         }
-        .frame(width: 420, height: 500)
+        .frame(width: 420, height: 420)
         .onDisappear {
             samplingTask?.cancel()
             countdownTask?.cancel()
@@ -43,225 +52,196 @@ struct CalibrationWizardView: View {
         }
     }
 
+    @ViewBuilder
+    private var footerButtons: some View {
+        switch step {
+        case 0:
+            Button(t("cancel"), action: cancelAndClose)
+                .buttonStyle(.bordered)
+            Button(t("calibration_start"), action: startUnlockCalibration)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        case 5:
+            Button(t("cancel"), action: cancelAndClose)
+                .buttonStyle(.bordered)
+            Button(t("calibration_apply_recommended"), action: applyValues)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        default:
+            Button(t("cancel"), action: cancelAndClose)
+                .buttonStyle(.bordered)
+        }
+    }
+
     // MARK: - Step 0: 欢迎
 
-    private var welcomeCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                Image(systemName: "location.viewfinder")
-                    .font(.system(size: 40))
-                    .foregroundStyle(FUnlockTheme.Accent.base.color)
-                Text(t("calibration_welcome_title"))
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text(t("calibration_welcome_desc"))
+    private var welcomeContent: some View {
+        VStack(spacing: FUnlockDesign.Space.sm) {
+            Image(systemName: "location.viewfinder")
+                .font(.system(size: 38))
+                .foregroundStyle(Color.accentColor)
+            Text(t("calibration_welcome_title"))
+                .font(.title3.weight(.semibold))
+            Text(t("calibration_welcome_desc"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if !errorMessage.isEmpty {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
                     .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                    .foregroundStyle(UITone.amber.textColor)
                     .multilineTextAlignment(.center)
-                if !errorMessage.isEmpty {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(FUnlockTheme.State.amberText.color)
-                        .multilineTextAlignment(.center)
-                }
-                HStack {
-                    Spacer()
-                    InstrumentButton(title: t("calibration_start"), kind: .primary) {
-                        startUnlockCalibration()
-                    }
-                }
+                    .padding(.top, 4)
             }
-            .frame(maxWidth: .infinity)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Step 1: 解锁倒计时
 
-    private var unlockCountdownCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                Text(t("calibration_unlock_step_title"))
-                    .font(.headline)
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text(t("calibration_unlock_step_desc"))
-                    .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    .multilineTextAlignment(.center)
+    private var unlockCountdownContent: some View {
+        VStack(spacing: FUnlockDesign.Space.md) {
+            Text(t("calibration_unlock_step_title"))
+                .font(.headline)
+            Text(t("calibration_unlock_step_desc"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
 
-                CalibrationRing(progress: Double(countdown) / 5.0,
-                                color: FUnlockTheme.Accent.base.color, size: 100) {
-                    Text("\(countdown)")
-                        .font(.title.monospacedDigit().weight(.bold))
-                }
-
-                Text(t("calibration_countdown_sampling"))
-                    .font(.caption)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+            CalibrationRing(progress: Double(countdown) / 5.0,
+                            color: Color.accentColor, size: 96) {
+                Text("\(countdown)")
+                    .font(.title.monospacedDigit().weight(.semibold))
             }
-            .frame(maxWidth: .infinity)
+
+            Text(t("calibration_countdown_sampling"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Step 2: 解锁采样
 
-    private var unlockSamplingCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                Text(t("calibration_sampling_unlock"))
-                    .font(.headline)
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text(t("calibration_stay_still"))
-                    .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+    private var unlockSamplingContent: some View {
+        VStack(spacing: FUnlockDesign.Space.md) {
+            Text(t("calibration_sampling_unlock"))
+                .font(.headline)
+            Text(t("calibration_stay_still"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
-                CalibrationRing(progress: samplingProgress,
-                                color: FUnlockTheme.State.safeFill.color, size: 100) {
-                    rssiReadout
-                }
-
-                Text(t("calibration_samples_collected") + "\(samples.count) " + t("calibration_samples_unit"))
-                    .font(.caption)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+            CalibrationRing(progress: samplingProgress,
+                            color: UITone.safe.fillColor, size: 96) {
+                rssiReadout
             }
-            .frame(maxWidth: .infinity)
+
+            Text(String(format: t("calibration_samples_format"), samples.count))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Step 3: 锁定倒计时
 
-    private var lockCountdownCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                Text(t("calibration_lock_step_title"))
-                    .font(.headline)
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text(t("calibration_lock_step_desc"))
-                    .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    .multilineTextAlignment(.center)
+    private var lockCountdownContent: some View {
+        VStack(spacing: FUnlockDesign.Space.md) {
+            Text(t("calibration_lock_step_title"))
+                .font(.headline)
+            Text(t("calibration_lock_step_desc"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
 
-                CalibrationRing(progress: Double(countdown) / 15.0,
-                                color: FUnlockTheme.State.amberFill.color, size: 110) {
-                    VStack(spacing: 2) {
-                        Text("\(countdown)")
-                            .font(.title.monospacedDigit().weight(.bold))
-                        Text(t("calibration_seconds_unit"))
-                            .font(.caption2)
-                            .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                    }
-                }
-
-                if countdown > 0 {
-                    Text(t("calibration_hurry_to_target"))
-                        .font(.caption)
-                        .foregroundStyle(FUnlockTheme.State.amberText.color)
+            CalibrationRing(progress: Double(countdown) / 15.0,
+                            color: UITone.amber.fillColor, size: 104) {
+                VStack(spacing: 2) {
+                    Text("\(countdown)")
+                        .font(.title.monospacedDigit().weight(.semibold))
+                    Text(t("calibration_seconds_unit"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .frame(maxWidth: .infinity)
+
+            if countdown > 0 {
+                Text(t("calibration_hurry_to_target"))
+                    .font(.caption)
+                    .foregroundStyle(UITone.amber.textColor)
+            }
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Step 4: 锁定采样
 
-    private var lockSamplingCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                Text(t("calibration_sampling_lock"))
-                    .font(.headline)
-                    .foregroundStyle(FUnlockTheme.Text.primary.color)
-                Text(t("calibration_hold_target"))
-                    .font(.callout)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+    private var lockSamplingContent: some View {
+        VStack(spacing: FUnlockDesign.Space.md) {
+            Text(t("calibration_sampling_lock"))
+                .font(.headline)
+            Text(t("calibration_hold_target"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
-                CalibrationRing(progress: samplingProgress,
-                                color: FUnlockTheme.State.dangerFill.color, size: 100) {
-                    rssiReadout
-                }
-
-                Text(t("calibration_samples_collected") + "\(samples.count) " + t("calibration_samples_unit"))
-                    .font(.caption)
-                    .foregroundStyle(FUnlockTheme.Text.secondary.color)
+            CalibrationRing(progress: samplingProgress,
+                            color: UITone.danger.fillColor, size: 96) {
+                rssiReadout
             }
-            .frame(maxWidth: .infinity)
+
+            Text(String(format: t("calibration_samples_format"), samples.count))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var rssiReadout: some View {
         VStack(spacing: 2) {
             Text(currentRSSI.map { "\($0)" } ?? "—")
-                .font(.title.monospacedDigit().weight(.bold))
+                .font(.title2.monospacedDigit().weight(.semibold))
             Text("dBm")
                 .font(.caption2)
-                .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                .foregroundStyle(.secondary)
         }
     }
 
     // MARK: - Step 5: 结果
 
-    private var resultCard: some View {
-        FUnlockCard {
-            VStack(spacing: FUnlockTheme.Space.sm) {
-                VStack(spacing: FUnlockTheme.Space.xs) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .font(.title)
-                        .foregroundStyle(FUnlockTheme.State.safeFill.color)
-                    Text(t("calibration_complete"))
-                        .font(.headline)
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
-                }
-                .frame(maxWidth: .infinity)
+    private var resultContent: some View {
+        let final = Self.computeFinalThresholds(avgUnlock: avgUnlock, avgLock: avgLock)
+        return VStack(spacing: FUnlockDesign.Space.sm) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 30))
+                .foregroundStyle(UITone.safe.textColor)
+            Text(t("calibration_complete"))
+                .font(.headline)
 
-                resultRow(icon: "lock.open.fill", label: t("calibration_avg_unlock"),
-                          value: "\(avgUnlock) dBm", tone: .safe)
-                resultRow(icon: "lock.fill", label: t("calibration_avg_lock"),
-                          value: "\(avgLock) dBm", tone: .amber)
-                resultRow(icon: "slider.horizontal.3", label: t("calibration_suggested_unlock"),
-                          value: "\(Self.computeFinalThresholds(avgUnlock: avgUnlock, avgLock: avgLock).unlock) dBm",
-                          tone: .neutral)
-                resultRow(icon: "slider.horizontal.3", label: t("calibration_suggested_lock"),
-                          value: "\(Self.computeFinalThresholds(avgUnlock: avgUnlock, avgLock: avgLock).lock) dBm",
-                          tone: .neutral)
-
-                HStack(spacing: FUnlockTheme.Space.xs) {
-                    Spacer()
-                    InstrumentButton(title: t("cancel"), kind: .ghost, action: cancelAndClose)
-                    InstrumentButton(title: t("calibration_apply_recommended"), kind: .primary,
-                                     action: applyValues)
+            Form {
+                Section {
+                    LabeledContent(t("calibration_avg_unlock")) {
+                        Text("\(avgUnlock) dBm").monospacedDigit()
+                    }
+                    LabeledContent(t("calibration_avg_lock")) {
+                        Text("\(avgLock) dBm").monospacedDigit()
+                    }
+                    LabeledContent(t("calibration_suggested_unlock")) {
+                        Text("\(final.unlock) dBm").monospacedDigit().fontWeight(.semibold)
+                    }
+                    LabeledContent(t("calibration_suggested_lock")) {
+                        Text("\(final.lock) dBm").monospacedDigit().fontWeight(.semibold)
+                    }
                 }
             }
-        }
-    }
-
-    private func resultRow(icon: String, label: String, value: String, tone: StatusTone) -> some View {
-        HStack {
-            Image(systemName: icon)
-                .foregroundStyle(tone.fillColor)
-                .frame(width: 20)
-            Text(label)
-                .font(.callout)
-                .foregroundStyle(FUnlockTheme.Text.primary.color)
-            Spacer()
-            Text(value)
-                .font(.callout.monospacedDigit().weight(.medium))
-                .foregroundStyle(FUnlockTheme.Text.primary.color)
+            .formStyle(.grouped)
         }
     }
 
     // MARK: - 计算
 
-    private var suggestedUnlock: Int {
-        let v = avgUnlock - 2
-        return SignalHysteresisEngine.clampRSSI(v)
-    }
-
-    private var suggestedLock: Int {
-        let v = avgLock - 2
-        return SignalHysteresisEngine.clampRSSI(v)
-    }
-
     /// 实际应用的最终阈值（静态纯函数，供测试与 Step 5 预览共用）：
     /// 均先钳制到 rssiRange；迟滞不足 gap 时上移 unlock（再钳上限），并保证 lock < unlock。
-    static func computeFinalThresholds(avgUnlock: Int, avgLock: Int) -> (unlock: Int, lock: Int) {
+    nonisolated static func computeFinalThresholds(avgUnlock: Int, avgLock: Int) -> (unlock: Int, lock: Int) {
         let suggestedUnlock = SignalHysteresisEngine.clampRSSI(avgUnlock - 2)
         let suggestedLock = SignalHysteresisEngine.clampRSSI(avgLock - 2)
         var finalUnlock = max(suggestedUnlock, suggestedLock + lockUnlockDelayGap)
@@ -336,12 +316,16 @@ struct CalibrationWizardView: View {
         samplingProgress = 0
         samplingTask = Task {
             let totalMs = duration * 10
+            var lastSampleAt: Date?
             for i in 0..<totalMs {
                 guard !Task.isCancelled else { return }
                 // 采样一律使用与实际靠近/离开判定同源的 effectiveRSSI；
-                // 只要仍有信号（presence 或 displayRSSI 非空）就不再退回慢收敛值。
+                // 仅在真实新样本到达时计入，避免同一信号被 100ms 轮询重复计数。
                 let snap = manager.fun.signalSnapshot()
-                if snap.presence || manager.rssi != nil {
+                if (snap.presence || manager.rssi != nil),
+                   let sampleAt = snap.lastRealSampleTime,
+                   sampleAt != lastSampleAt {
+                    lastSampleAt = sampleAt
                     let eff = Int(snap.effectiveRSSI.rounded())
                     samples.append(eff)
                     currentRSSI = eff
@@ -351,6 +335,7 @@ struct CalibrationWizardView: View {
             }
             samplingProgress = 1.0
             try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
             completion()
         }
     }
@@ -397,11 +382,11 @@ private struct CalibrationRing<Content: View>: View {
     var body: some View {
         ZStack {
             Circle()
-                .stroke(FUnlockTheme.Surface.well.color, lineWidth: 8)
+                .stroke(Color.primary.opacity(0.09), lineWidth: 6)
                 .frame(width: size, height: size)
             Circle()
                 .trim(from: 0, to: progress)
-                .stroke(color, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                .stroke(color, style: StrokeStyle(lineWidth: 6, lineCap: .round))
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(-90))
             center()

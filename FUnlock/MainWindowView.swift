@@ -4,6 +4,7 @@
 import SwiftUI
 import AppKit
 import CoreBluetooth
+import FUnlockUI
 
 // MARK: - Tab 枚举（4 分区 + 旧 key 兼容路由）
 
@@ -39,14 +40,17 @@ enum MenuTab: String, CaseIterable, Identifiable {
     }
 }
 
+private enum ActiveSheet: String, Identifiable {
+    case calibration, onboarding, about
+    var id: String { rawValue }
+}
+
 struct MainWindowView: View {
     var manager: FUnManager
     var fun: FUn
 
     @State private var selectedTab: MenuTab = .overview
-    @State private var showCalibration = false
-    @State private var showOnboarding = false
-    @State private var showAbout = false
+    @State private var activeSheet: ActiveSheet?
     @State private var onboardingStep = 0
     @State private var toastMessage: String? = nil
     @State private var toastIcon = ""
@@ -54,6 +58,7 @@ struct MainWindowView: View {
     /// 当前 toast 的世代标识：连续 showToast 时旧延迟任务据此放弃收尾
     @State private var currentToastID = UUID()
     @State private var previousConnected: Bool? = nil
+    @State private var settingsActive = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -65,21 +70,24 @@ struct MainWindowView: View {
         self.manager = manager
         self.fun = fun
         self._selectedTab = State(initialValue: initialTab)
+        let permissions = PermissionStatus.current()
+        _axGranted = State(initialValue: permissions.accessibility)
+        _btGranted = State(initialValue: permissions.bluetooth)
     }
 
     var body: some View {
         NavigationSplitView {
             SidebarView(selectedTab: $selectedTab, manager: manager) {
-                showAbout = true
+                activeSheet = .about
             }
-            .navigationSplitViewColumnWidth(min: 196, ideal: 212, max: 240)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 216, max: 244)
         } detail: {
             VStack(alignment: .leading, spacing: 0) {
                 if !axGranted || !btGranted {
                     permissionNotices
-                        .padding(.horizontal, FUnlockTheme.Space.lg)
-                        .padding(.top, FUnlockTheme.Space.sm)
-                        .padding(.bottom, FUnlockTheme.Space.xs)
+                        .padding(.horizontal, FUnlockDesign.Space.lg)
+                        .padding(.top, FUnlockDesign.Space.sm)
+                        .padding(.bottom, FUnlockDesign.Space.xs)
                 }
                 contentView
             }
@@ -87,21 +95,11 @@ struct MainWindowView: View {
             .navigationTitle(selectedTab.label)
         }
         .frame(minWidth: 680, minHeight: 520)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    toggleSidebar()
-                } label: {
-                    Image(systemName: "sidebar.left")
-                }
-                .help(t("sidebar_toggle"))
-            }
-        }
         .overlay(alignment: .top) {
             if let msg = toastMessage {
-                ToastView(message: msg, icon: toastIcon, color: toastColor)
+                FloatingToast(message: msg, icon: toastIcon, color: toastColor)
                     .transition(.move(edge: .top).combined(with: .opacity))
-                    .padding(.top, FUnlockTheme.Space.xs)
+                    .padding(.top, FUnlockDesign.Space.xs)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: toastMessage)
@@ -109,11 +107,11 @@ struct MainWindowView: View {
             previousConnected = manager.connected
             refreshPermissions()
             if !ConfigStore.shared.defaults.bool(forKey: "hasCompletedOnboarding") {
-                showOnboarding = true
+                activeSheet = .onboarding
             }
         }
-        .task(id: !axGranted || !btGranted) {
-            guard !axGranted || !btGranted else { return }
+        .task(id: settingsActive && (!axGranted || !btGranted)) {
+            guard settingsActive && (!axGranted || !btGranted) else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { break }
@@ -139,30 +137,40 @@ struct MainWindowView: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { selectedTab = .overview }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            settingsActive = true
             refreshPermissions()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            settingsActive = false
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("com.funlock.bluetoothStateChanged"))) { _ in
             refreshPermissions()
         }
-        .onReceive(DistributedNotificationCenter.default.publisher(for: NSNotification.Name("com.funlock.selectTab"))) { notif in
+        .onReceive(DistributedNotificationCenter.default.publisher(for: NSNotification.Name("com.funlock.selectTab")).receive(on: DispatchQueue.main)) { notif in
             if let raw = notif.object as? String, let tab = MenuTab.resolve(raw) {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { selectedTab = tab }
             }
         }
-        .sheet(isPresented: $showCalibration) {
-            CalibrationWizardView(manager: manager, isPresented: $showCalibration)
-        }
-        .sheet(isPresented: $showOnboarding) {
-            OnboardingView(step: $onboardingStep, isPresented: $showOnboarding) {
-                // 关闭引导后立即打开校准向导
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    showCalibration = true
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .calibration:
+                CalibrationWizardView(manager: manager, isPresented: sheetBinding(.calibration))
+            case .onboarding:
+                OnboardingView(step: $onboardingStep, isPresented: sheetBinding(.onboarding)) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        activeSheet = .calibration
+                    }
                 }
+            case .about:
+                AboutView()
             }
         }
-        .sheet(isPresented: $showAbout) {
-            AboutView()
-        }
+    }
+    private func sheetBinding(_ sheet: ActiveSheet) -> Binding<Bool> {
+        Binding(
+            get: { activeSheet == sheet },
+            set: { if $0 { activeSheet = sheet } else if activeSheet == sheet { activeSheet = nil } }
+        )
     }
 
     // MARK: - 内容
@@ -171,7 +179,7 @@ struct MainWindowView: View {
     private var contentView: some View {
         switch selectedTab {
         case .overview:
-            OverviewView(manager: manager, fun: fun, showCalibration: $showCalibration)
+            OverviewView(manager: manager, fun: fun, showCalibration: sheetBinding(.calibration))
         case .behavior:
             BehaviorSettingsView()
         case .scenarios:
@@ -188,6 +196,14 @@ struct MainWindowView: View {
         toastMessage = message
         toastIcon = icon
         toastColor = color
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue
+            ]
+        )
         let toastID = UUID()
         currentToastID = toastID
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -200,10 +216,10 @@ struct MainWindowView: View {
 
     @ViewBuilder
     private var permissionNotices: some View {
-        VStack(alignment: .leading, spacing: FUnlockTheme.Space.xs) {
+        VStack(alignment: .leading, spacing: FUnlockDesign.Space.xs) {
             if !axGranted {
-                InlineNotice(
-                    tone: .warning,
+                NoticeBanner(
+                    tone: .amber,
                     title: t("permission_banner_ax"),
                     message: t("permission_banner_ax_hint"),
                     actionTitle: t("permission_banner_ax_action")
@@ -215,8 +231,8 @@ struct MainWindowView: View {
                 }
             }
             if !btGranted {
-                InlineNotice(
-                    tone: .warning,
+                NoticeBanner(
+                    tone: .amber,
                     title: t("permission_banner_bt"),
                     actionTitle: t("permission_banner_bt_action")
                 ) {

@@ -2,6 +2,7 @@
 // 首次使用引导：3 步，可回退，Esc / 关闭即跳过，末步可直达校准向导
 
 import SwiftUI
+import FUnlockUI
 
 struct OnboardingView: View {
     @Binding var step: Int
@@ -12,58 +13,69 @@ struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        SheetScaffold(title: "FUnlock", onClose: finishOnboarding) {
-            VStack(spacing: FUnlockTheme.Space.md) {
+        ModalSheetScaffold(
+            title: "FUnlock",
+            closeAccessibilityLabel: t("sheet_close"),
+            onClose: finishOnboarding
+        ) {
+            VStack(spacing: FUnlockDesign.Space.md) {
                 HStack(spacing: 6) {
                     ForEach(0..<3) { i in
                         Circle()
-                            .fill(i <= step ? FUnlockTheme.Accent.base.color
-                                            : FUnlockTheme.Surface.borderStrong.color.opacity(0.4))
+                            .fill(i <= step ? Color.accentColor : Color.primary.opacity(0.18))
                             .frame(width: 6, height: 6)
                     }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(step + 1) / 3")
+                .padding(.top, FUnlockDesign.Space.sm)
 
-                VStack(spacing: FUnlockTheme.Space.xs) {
+                VStack(spacing: FUnlockDesign.Space.xs) {
                     Image(systemName: stepIcon)
-                        .font(.system(size: 40))
-                        .foregroundStyle(FUnlockTheme.Accent.base.color)
+                        .font(.system(size: 38))
+                        .foregroundStyle(Color.accentColor)
                     Text(stepTitle)
                         .font(.title3.weight(.semibold))
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
+                        .foregroundStyle(.primary)
                     Text(stepDescription)
                         .font(.callout)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
+                        .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, FUnlockTheme.Space.md)
-
-                SheetFooter {
-                    if step > 0 {
-                        InstrumentButton(title: t("onboarding_back"), kind: .ghost) {
-                            withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.standard) { step -= 1 }
-                        }
-                    }
-                    if step < 2 {
-                        InstrumentButton(title: t("onboarding_skip"), kind: .ghost,
-                                         action: finishOnboarding)
-                        InstrumentButton(title: t("onboarding_next"), kind: .primary) {
-                            withAnimation(reduceMotion ? nil : FUnlockTheme.Motion.standard) { step += 1 }
-                        }
-                    } else {
-                        InstrumentButton(title: t("onboarding_open_calibration"), kind: .secondary) {
-                            // 先落「已完成」，避免下次启动重复弹引导
-                            finishOnboarding()
-                            onOpenCalibration?()
-                        }
-                        InstrumentButton(title: t("onboarding_start"), kind: .primary,
-                                         action: finishOnboarding)
-                    }
+                .padding(.vertical, FUnlockDesign.Space.md)
+                .padding(.horizontal, FUnlockDesign.Space.lg)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } footer: {
+            if step > 0 {
+                Button(t("onboarding_back")) {
+                    withAnimation(reduceMotion ? nil : FUnlockDesign.Motion.standard) { step -= 1 }
                 }
+                .buttonStyle(.borderless)
+            }
+            if step < 2 {
+                Button(t("onboarding_skip"), action: finishOnboarding)
+                    .buttonStyle(.borderless)
+                Button(t("onboarding_next")) {
+                    withAnimation(reduceMotion ? nil : FUnlockDesign.Motion.standard) { step += 1 }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            } else {
+                Button(t("onboarding_open_calibration")) {
+                    // 先落「已完成」，避免下次启动重复弹引导
+                    finishOnboarding()
+                    onOpenCalibration?()
+                }
+                .buttonStyle(.bordered)
+                Button(t("onboarding_start"), action: finishOnboarding)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
         }
-        .frame(width: 380, height: 420)
+        .frame(width: 380, height: 380)
     }
 
     private func finishOnboarding() {
@@ -72,13 +84,13 @@ struct OnboardingView: View {
     }
 
     /// 标记引导完成（测试可注入隔离 suite）
-    static func markCompleted(in defaults: UserDefaults = ConfigStore.shared.defaults) {
+    nonisolated static func markCompleted(in defaults: UserDefaults = ConfigStore.shared.defaults) {
         defaults.set(true, forKey: "hasCompletedOnboarding")
     }
 
     private var stepIcon: String {
         switch step {
-        case 0: return "lock.open.fill"
+        case 0: return "lock.open"
         case 1: return "antenna.radiowaves.left.and.right"
         default: return "wand.and.stars"
         }

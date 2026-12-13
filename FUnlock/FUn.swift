@@ -21,9 +21,9 @@ private final class BLELogThrottler: @unchecked Sendable {
 
 private let bleLogThrottler = BLELogThrottler()
 func throttledBleLog(_ key: String, interval: TimeInterval = 1.0,
-                     _ event: String, _ fields: [(String, String?)] = []) {
+                     _ event: String, _ fields: @autoclosure () -> [(String, String?)] = []) {
     guard bleLogThrottler.shouldLog(key: key, interval: interval) else { return }
-    AppLog.debug(.ble, event, fields)
+    AppLog.debug(.ble, event, fields())
 }
 
 /// BLE 服务/特征 UUID 命名空间
@@ -85,8 +85,16 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         get { lock.withLock { scanner.devices } }
         set { lock.withLock { scanner.devices = newValue } }
     }
-    weak var delegate: FUnDelegate?
-    var inputMonitor: InputActivityMonitor?
+    private weak var _delegate: FUnDelegate?
+    var delegate: FUnDelegate? {
+        get { lock.withLock { _delegate } }
+        set { lock.withLock { _delegate = newValue } }
+    }
+    private(set) var _inputMonitor: InputActivityMonitor?
+    var inputMonitor: InputActivityMonitor? {
+        get { lock.withLock { _inputMonitor } }
+        set { lock.withLock { _inputMonitor = newValue } }
+    }
 
     /// 用户是否有输入活动（nil-safe，线程安全）
     var isUserInputActive: Bool {
@@ -116,11 +124,25 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     /// 锁定阈值（dBm）：与 unlockRSSI 同模式，computed 访问器自带锁（锁内用 `_lockRSSI`）
     var lockRSSI: Int {
         get { lock.withLock { _lockRSSI } }
-        set { lock.withLock { _lockRSSI = newValue } }
+        set {
+            lock.withLock { _lockRSSI = newValue }
+            if newValue == Self.LOCK_DISABLED {
+                cancelHeartbeat()
+                scheduler.cancel(.lockConfirm)
+            }
+        }
     }
     private(set) var _lockRSSI = -80
-    var proximityTimeout = 15.0
-    var signalTimeout = 60.0
+    private(set) var _proximityTimeout = 15.0
+    var proximityTimeout: TimeInterval {
+        get { lock.withLock { _proximityTimeout } }
+        set { lock.withLock { _proximityTimeout = newValue } }
+    }
+    private(set) var _signalTimeout = 60.0
+    var signalTimeout: TimeInterval {
+        get { lock.withLock { _signalTimeout } }
+        set { lock.withLock { _signalTimeout = newValue } }
+    }
     private var powerWarn = true
     /// 上次断电告警时间：同一分钟内的重复断电不反复弹窗
     private var lastPowerWarnTime = Date.distantPast
@@ -152,6 +174,8 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     var signalLostCount: Int = 0
     // 冷静期：解锁后短时间内不触发锁定，防止振荡
     var lastProximityEventTime: Date = .distantPast
+    /// 近场 approach 回调节流：重复采样不重复派发主线程任务
+    var lastApproachDispatchTime: Date = .distantPast
     let proximityGracePeriod: TimeInterval = 5.0
     // 锁屏计时器结算守卫（共享 lock 保护）：启动时间、启动前轮询间隔、是否已延长一次
     var lockTimerStartedAt: Date = .distantPast
@@ -166,8 +190,26 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     /// 真实 BLE 采样时间戳与监控起始时间（不受 lockOnIdle 键鼠活跃复位影响），
     /// 用于检测绑定设备长期完全无信号（如 macOS 解除配对导致随机地址轮换、旧 UUID 失效）
     var lastRealSampleTime: Date?
+    private var sleepSampleBaseline: Date?
+    var isWaitingForPostSleepSample: Bool {
+        lock.withLock {
+            guard let sleepSampleBaseline else { return false }
+            return (lastRealSampleTime ?? .distantPast) <= sleepSampleBaseline
+        }
+    }
+    func markSystemSleep() { lock.withLock { sleepSampleBaseline = Date() } }
+    func invalidateStalePresenceOnWake() {
+        lock.withLock {
+            if let sleepSampleBaseline, (lastRealSampleTime ?? .distantPast) <= sleepSampleBaseline {
+                presence = false
+            }
+            sleepSampleBaseline = nil
+        }
+    }
     /// advertisementOnly 长期无样本提示只派发一次；真实样本到达后复位。
     var advertisementStaleNotified = false
+    /// UI 信号陈旧上报去重：同一段失联只派发一次 signalStale；真实样本到达后复位。
+    var signalStaleReported = false
     var monitorStartedAt: Date = Date()
     /// 近场断连标记：断连前信号高于锁定阈值（链路闪断/身份轮换）时置位。
     /// 置位期间冻结有效信号衰减，避免合成衰减把在场的强信号"算"到锁定阈值以下；
@@ -244,12 +286,14 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             scanner.handler.stableCount = 0
             scanner.handler.activePollInterval = 2.0
             scanner.handler.lastEstimatedRSSI = 0
+            scanner.handler.lastReadAt = 0
             signalLostCount = 0
             pipeline.reset()
             let now = Date()
             lastReceiveTime = now
             lastRealSampleTime = nil
             advertisementStaleNotified = false
+            signalStaleReported = false
             monitorStartedAt = now
             effectiveRSSI = -60.0
             displayRSSI = -60.0
@@ -303,6 +347,9 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
             lock.withLock { scanner.monitoredPeripheral = peripheral }
             if peripheral.state == .disconnected {
                 centralMgr.connect(peripheral, options: nil)
+            } else if peripheral.state == .connected {
+                // 系统级已连接（如应用重启后）：复用连接回调完成激活，避免永久等待重连
+                scanner.handler.centralManager(centralMgr, didConnect: peripheral)
             }
         }
 
@@ -349,7 +396,9 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
     func applyNegativeHint(_ source: NegativeHintSource) {
         let state = lock.withLock { () -> (monitored: Bool, present: Bool, peripheral: CBPeripheral?, passive: Bool) in
             let monitored = scanner.monitoredUUID != nil
-            guard monitored, presence else {
+            guard monitored, presence,
+                  !scanner.passiveMode,
+                  scanner.monitoredBinding?.transport != .advertisementOnly else {
                 return (monitored, presence, scanner.monitoredPeripheral, scanner.passiveMode)
             }
             if scanner.handler.activePollInterval > 0.5 {
@@ -379,11 +428,11 @@ class FUn: NSObject, @unchecked Sendable, BLEScannerHost {
         case .heartbeat:
             handleHeartbeatTick()
         case .lockConfirm:
-            handleLockTimerFire()
+            handleLockTimerFire(scheduledAt: scheduledAt)
         case .activePoll:
             scanner.handler.handleActivePollTick()
         case .peripheralConnectTimeout:
-            scanner.handler.handleConnectionTimeout()
+            scanner.handler.handleConnectionTimeout(scheduledAt: scheduledAt)
         case .deviceExpiry(let uuid):
             scanner.handleDeviceExpiry(uuid: uuid, scheduledAt: scheduledAt)
         case .keepAliveRenew:
@@ -434,8 +483,14 @@ extension FUn {
         // 恢复供电后重置告警资格，并通知宿主清除已投递的蓝牙关闭通知；
         // 真正告警仍由 scannerDidPowerOff 的 60s 限频控制
         lock.withLock { powerWarn = true }
-        if lock.withLock({ powerWarn && scanner.monitoredUUID != nil }) {
-            schedulePairingCheck()
+        let (isActivePreferred, hasMonitored) = lock.withLock {
+            (scanner.monitoredBinding?.transport == .activePreferred, scanner.monitoredUUID != nil)
+        }
+        if hasMonitored {
+            if isActivePreferred { schedulePairingCheck() }
+            // 重新供电后重启信号超时/失联检查链，否则监控设备可能再无兜底判定
+            resetSignalTimer()
+            resetSignalStaleTimer()
         }
         Task { @MainActor [weak self] in
             self?.delegate?.bluetoothPowerRecovered()
@@ -472,7 +527,7 @@ extension FUn {
             let isNear: Bool
             if _unlockRSSI != Self.UNLOCK_DISABLED {
                 let trigger = SignalHysteresisEngine.offsetSetting("preUnlockTrigger", default: Self.defaultPreUnlockTrigger)
-                let stair = _unlockRSSI - trigger
+                let stair = max(-100, _unlockRSSI - trigger)
                 let nearClimb = SignalHysteresisEngine.isNearThreshold(effectiveRSSI, threshold: Double(stair))
                 let lockThreshold = SignalHysteresisEngine.resolvedLockThreshold(unlockRSSI: _unlockRSSI, lockRSSI: _lockRSSI)
                 let nearLock = _lockRSSI == Self.LOCK_DISABLED

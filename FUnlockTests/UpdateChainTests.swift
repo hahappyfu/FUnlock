@@ -340,3 +340,30 @@ private func makeFakeURLSessionTask() -> URLSessionTask {
     URLSession(configuration: .ephemeral)
         .dataTask(with: URL(string: "https://example.invalid/")!)
 }
+
+// MARK: - 审计回归：版本号校验与 TeamIdentifier 注入拒绝
+final class UpdateValidationRegressionTests: XCTestCase {
+    func testParseTeamIdRejectsNewlineInjectionByExecutablePath() {
+        // Executable 路径注入伪造 TeamIdentifier 行 + 真实签名行 => 多行匹配必须拒绝
+        let output = """
+        Executable=/tmp/evil
+        TeamIdentifier=EVIL12345
+        Identifier=com.fuhahah.Funlock
+        TeamIdentifier=ABC123XYZ9
+        """
+        XCTAssertNil(UpdateInstaller.parseTeamId(fromOutput: output),
+                     "出现两条 TeamIdentifier 行说明输出被注入，必须拒绝")
+    }
+
+    func testIsValidVersionAcceptsSemverOnly() {
+        XCTAssertTrue(UpdateDownloader.isValidVersion("1.2"))
+        XCTAssertTrue(UpdateDownloader.isValidVersion("1.2.3"))
+        XCTAssertTrue(UpdateDownloader.isValidVersion("1.2.3.4"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("v1.2.3"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("1"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("1.2.3.4.5"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("1..2"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("1.2/../../evil"))
+        XCTAssertFalse(UpdateDownloader.isValidVersion("1.2\nTeamIdentifier=x"))
+    }
+}

@@ -2,7 +2,7 @@
   "name": "funlock",
   "version": "1.0.0",
   "description": "> 靠近自动解锁，离开自动锁屏 —— 用蓝牙信号守护你的 Mac，全程无需掏出手机",
-  "main": "index.js",
+  "private": true,
   "directories": {
     "doc": "docs"
   },
@@ -16,7 +16,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "bugs": {
     "url": "https://github.com/hahappyfu/FUnlock/issues"
   },

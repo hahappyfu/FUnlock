@@ -14,7 +14,8 @@ let package = Package(
         ),
         .testTarget(
             name: "FUnlockCoreTests",
-            dependencies: ["FUnlockCore"]
+            dependencies: ["FUnlockCore"],
+            swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         )
     ]
 )

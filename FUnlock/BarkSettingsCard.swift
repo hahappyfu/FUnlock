@@ -1,7 +1,8 @@
 // BarkSettingsCard.swift
-// 设置页 Bark 推送通知卡片：开关 / Key 与服务器校验 / 测试按钮 + 行内结果
+// 设置页 Bark 推送通知配置：原生 Form 控件 + Key 与服务器校验 / 测试按钮
 
 import SwiftUI
+import FUnlockUI
 
 struct BarkSettingsCard: View {
     @AppStorage("barkNotify", store: ConfigStore.shared.defaults) private var barkNotify = false
@@ -33,26 +34,16 @@ struct BarkSettingsCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FUnlockTheme.Space.sm) {
-            HStack(spacing: FUnlockTheme.Space.sm) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(t("bark_settings_title"), systemImage: "bell.badge.fill")
-                        .font(.body)
-                    Text(t("bark_settings_desc"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: FUnlockTheme.Space.xs)
-                Toggle("", isOn: $barkNotify)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .accessibilityLabel(Text(t("bark_settings_title")))
-            }
+        VStack(alignment: .leading, spacing: FUnlockDesign.Space.sm) {
+            SettingToggleRow(
+                title: t("bark_settings_title"),
+                subtitle: t("bark_settings_desc"),
+                isOn: $barkNotify
+            )
 
             if barkNotify {
                 keyRow
                 serverRow
-                Divider()
                 testRow
                 if !testStateMessage.isEmpty {
                     Text(testStateMessage)
@@ -67,40 +58,40 @@ struct BarkSettingsCard: View {
 
     private var keyRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                Text(t("bark_key_label"))
-                    .font(.body)
-                TextField(t("bark_key_placeholder"), text: $key)
-                    .font(.body)
+            LabeledContent(t("bark_key_label")) {
+                SecureField(t("bark_key_placeholder"), text: $key)
                     .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .onSubmit { key = normalizedKey }
+                    .onChange(of: key) { _, _ in testState = .idle }
             }
             if !key.isEmpty && !keyValid {
                 Text(t("bark_key_invalid"))
                     .font(.caption)
-                    .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                    .foregroundStyle(UITone.danger.textColor)
             }
         }
     }
 
     private var serverRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                Text(t("bark_server_label"))
-                    .font(.body)
+            LabeledContent(t("bark_server_label")) {
                 TextField(t("bark_server_placeholder"), text: $server)
-                    .font(.body)
                     .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .onSubmit { server = normalizedServer }
+                    .onChange(of: server) { _, _ in testState = .idle }
             }
             if !normalizedServer.isEmpty && !serverValid {
                 Text(t("bark_server_https_only"))
                     .font(.caption)
-                    .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                    .foregroundStyle(UITone.danger.textColor)
             }
         }
     }
 
     private var testRow: some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
+        HStack(spacing: FUnlockDesign.Space.xs) {
             Button(t("bark_send_test")) { runTest() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -122,9 +113,9 @@ struct BarkSettingsCard: View {
 
     private var testStateColor: Color {
         switch testState {
-        case .success: return FUnlockTheme.State.safeText.color
-        case .failure: return FUnlockTheme.State.dangerText.color
-        case .idle: return FUnlockTheme.Text.secondary.color
+        case .success: return UITone.safe.textColor
+        case .failure: return UITone.danger.textColor
+        case .idle: return FUnlockDesign.Text.secondary
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - 信号轮询与锁屏超时全局常量（自 FUn.swift 迁入纯逻辑包）
 
@@ -17,15 +18,24 @@ public let mildSlopeThreshold = 1.0
 // MARK: - 线程安全锁
 
 public final class UnfairLock: @unchecked Sendable {
-    private var _lock = os_unfair_lock()
-    public init() {}
-    public func lock() { os_unfair_lock_lock(&_lock) }
-    public func unlock() { os_unfair_lock_unlock(&_lock) }
-    public func withLock<T>(_ body: () -> T) -> T {
+    private let _lock: UnsafeMutablePointer<os_unfair_lock>
+
+    public init() {
+        _lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        _lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        _lock.deinitialize(count: 1)
+        _lock.deallocate()
+    }
+
+    public func lock() { os_unfair_lock_lock(_lock) }
+    public func unlock() { os_unfair_lock_unlock(_lock) }
+    public func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock()
-        let result = body()
-        unlock()
-        return result
+        defer { unlock() }
+        return try body()
     }
 }
 
@@ -61,6 +71,8 @@ public struct SignalPipeline: Equatable, Sendable {
     public var rssiTimestamps: [Date] = []
     /// 输入活跃时重置衰减基准，防止用户操作期间 effectiveRSSI 因时间衰减跌破阈值
     public var decayBaseline: Date = .distantPast
+    /// 最近一次已处理样本的时间戳（独立于 rssiTimestamps，避免 deviceClose 清窗后丢失 >30s 中断上下文）
+    public var lastProcessedAt: Date? = nil
     public let windowDuration: TimeInterval = 1.5
 
     // Kalman 参数
@@ -101,11 +113,13 @@ public struct SignalPipeline: Equatable, Sendable {
     public mutating func process(rssi: Int, source: SignalSource, now: Date) -> SignalDecision {
         // S-1: 信号中断恢复（距上一采样 >30s）先重置 Kalman 状态再摄入当前样本，
         // 避免恢复后首样本被当「紧邻采样」（陈旧估计 + 稳态小增益缓慢爬向真实值）。
-        // 生产路径当前点已由调用方先追加（last 即当前），故取倒数第二个为上一采样；
-        // 直接调用时 last 即上一采样
-        let lastSampleTime: Date? = rssiTimestamps.count >= 2
-            ? rssiTimestamps[rssiTimestamps.count - 2]
-            : rssiTimestamps.last
+        // 优先使用 lastProcessedAt（即使 deviceClose 清空了窗口，仍可识别 >30s 中断）
+        let lastSampleTime: Date? = lastProcessedAt ?? (
+            rssiTimestamps.count >= 2
+                ? rssiTimestamps[rssiTimestamps.count - 2]
+                : rssiTimestamps.last
+        )
+        let didResetAfterInterruption: Bool
         if let lastSampleTime = lastSampleTime,
            now.timeIntervalSince(lastSampleTime) > interruptionResetThreshold {
             // 中断恢复：估计与斜率都对齐当前样本，并清空陈旧窗口，
@@ -116,6 +130,9 @@ public struct SignalPipeline: Equatable, Sendable {
             smoothedSlope = 0.0
             latestRSSIs = [Double(rssi)]
             rssiTimestamps = [now]
+            didResetAfterInterruption = true
+        } else {
+            didResetAfterInterruption = false
         }
 
         // S0: 源标记
@@ -129,11 +146,17 @@ public struct SignalPipeline: Equatable, Sendable {
         let slope = slopeEmaAlpha * rawSlope + (1 - slopeEmaAlpha) * smoothedSlope
         smoothedSlope = slope
 
-        // S3: Kalman（dt 取上一样本间隔：rssiTimestamps 已含当前点，倒数两个即其间隔；无历史则 1s）
-        let dt: TimeInterval = rssiTimestamps.count >= 2
-            ? rssiTimestamps[rssiTimestamps.count - 1].timeIntervalSince(rssiTimestamps[rssiTimestamps.count - 2])
-            : 1.0
+        // S3: Kalman（优先取上一样本间隔；刚从 >30s 中断复位或首包时 dt = 1s）
+        let dt: TimeInterval
+        if didResetAfterInterruption {
+            dt = 1.0
+        } else if let prev = lastSampleTime {
+            dt = max(now.timeIntervalSince(prev), 0)
+        } else {
+            dt = 1.0
+        }
         let estimate = computeKalman(rssi: rssi, slope: slope, isAnomalous: isAnomalous, dt: dt)
+        lastProcessedAt = now
 
         // S4: 采样到达即视为新鲜样本，不做采样间隔内的静态扣分。
         // 旧实现按「距上一样本的时间」无条件扣 0.5–1.0 dB，正常 2s 采样也会产生常驻负偏置：
@@ -198,6 +221,9 @@ public struct SignalPipeline: Equatable, Sendable {
 
     private mutating func computeKalman(rssi: Int, slope: Double, isAnomalous: Bool, dt: TimeInterval) -> Double {
         let measurement = Double(rssi)
+        if kalmanSampleCount == 0 {
+            kalmanEstimate = measurement
+        }
         let delta = measurement - kalmanEstimate
         // Q 按采样间隔缩放：0.5/2/8s 三档等效过程噪声一致，8s 档对真实移动不再「失聪」
         let dtScale = min(max(dt, 0.5), 5.0)
@@ -240,5 +266,6 @@ public struct SignalPipeline: Equatable, Sendable {
         latestRSSIs.removeAll()
         rssiTimestamps.removeAll()
         decayBaseline = .distantPast
+        lastProcessedAt = nil
     }
 }

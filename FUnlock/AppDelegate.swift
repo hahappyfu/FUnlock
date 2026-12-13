@@ -10,6 +10,7 @@ import Combine
 import CoreBluetooth
 import CoreGraphics
 import FUnlockCore
+import FUnlockUI
 
 // MARK: - 输入活动监听
 
@@ -64,6 +65,13 @@ private func hotKeyCallback(_ nextHandler: EventHandlerCallRef?,
 
 // MARK: - 权限检查视图
 
+/// 权限状态查询单一入口：PermissionCheckView 与启动检查共用，避免两处判定漂移。
+enum PermissionStatus {
+    static func current() -> (accessibility: Bool, bluetooth: Bool) {
+        (AXIsProcessTrusted(), CBManager.authorization == .allowedAlways)
+    }
+}
+
 struct PermissionCheckView: View {
     @State private var accessibilityGranted = false
     @State private var bluetoothGranted = false
@@ -78,34 +86,42 @@ struct PermissionCheckView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FUnlockTheme.Space.md) {
-            Text(t("permission_check_title"))
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(FUnlockTheme.Text.primary.color)
+        VStack(alignment: .leading, spacing: 0) {
+            Form {
+                Section {
+                    NoticeBanner(
+                        tone: allGranted ? .neutral : .amber,
+                        title: t("permission_check_desc")
+                    )
+                } header: {
+                    Text(t("permission_check_title"))
+                }
 
-            InlineNotice(tone: allGranted ? .info : .warning,
-                         title: t("permission_check_desc"))
-
-            VStack(spacing: FUnlockTheme.Space.xs) {
-                row(t("permission_ax_name"), t("permission_ax_desc"), accessibilityGranted) { requestAX() }
-                row(t("permission_bt_name"), t("permission_bt_desc"), bluetoothGranted) { requestBT() }
+                Section {
+                    row(t("permission_ax_name"), t("permission_ax_desc"), accessibilityGranted) { requestAX() }
+                    row(t("permission_bt_name"), t("permission_bt_desc"), bluetoothGranted) { requestBT() }
+                }
             }
+            .formStyle(.grouped)
 
-            HStack(spacing: FUnlockTheme.Space.xs) {
+            Divider()
+
+            HStack(spacing: FUnlockDesign.Space.xs) {
                 Spacer(minLength: 0)
-                InstrumentButton(title: t("permission_skip_all"), kind: .ghost) { close() }
+                Button(t("permission_skip_all")) { close() }
+                    .buttonStyle(.borderless)
                     .keyboardShortcut(.cancelAction)
-                InstrumentButton(title: allGranted ? t("permission_done") : t("permission_refresh"),
-                                 kind: .primary) {
+                Button(allGranted ? t("permission_done") : t("permission_refresh")) {
                     refresh()
                     if allGranted { close() }
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, FUnlockDesign.Space.lg)
+            .padding(.vertical, FUnlockDesign.Space.sm)
         }
-        .padding(FUnlockTheme.Space.xl)
-        .frame(width: 460)
-        .background(FUnlockTheme.Surface.canvas.color)
+        .frame(width: 460, height: 340)
         .onAppear { refresh() }
         // 用户从系统设置授权后切回应用时自动刷新
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -114,31 +130,30 @@ struct PermissionCheckView: View {
     }
 
     private func row(_ name: String, _ desc: String, _ granted: Bool, _ action: @escaping () -> Void) -> some View {
-        FUnlockCard(padding: FUnlockTheme.Space.sm) {
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(granted ? FUnlockTheme.State.safeFill.color
-                                             : FUnlockTheme.State.amberFill.color)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(FUnlockTheme.Text.primary.color)
-                    Text(desc)
-                        .font(.caption)
-                        .foregroundStyle(FUnlockTheme.Text.secondary.color)
-                }
-                Spacer(minLength: FUnlockTheme.Space.xs)
-                if !granted {
-                    InstrumentButton(title: t("permission_grant"), kind: .secondary, action: action)
-                }
+        HStack(spacing: FUnlockDesign.Space.xs) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.title3)
+                .foregroundStyle(granted ? UITone.safe.textColor : UITone.amber.textColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.body.weight(.medium))
+                Text(desc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: FUnlockDesign.Space.xs)
+            if !granted {
+                Button(t("permission_grant"), action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
     }
 
     private func refresh() {
-        accessibilityGranted = AXIsProcessTrusted()
-        bluetoothGranted = (CBManager.authorization == .allowedAlways)
+        let permissions = PermissionStatus.current()
+        accessibilityGranted = permissions.accessibility
+        bluetoothGranted = permissions.bluetooth
         AppLog.info(.app, "permissionCheckRefresh", [("accessibility", "\(accessibilityGranted)"), ("bluetooth", "\(bluetoothGranted)")])
     }
 
@@ -157,8 +172,11 @@ func openSystemSettingsPane(_ pane: String) {
         if NSWorkspace.shared.open(url) { return }
     }
     // 2. 兜底旧版 AppleScript（macOS 12 及更早 Monterey）
+    // NSAppleScript 同步执行会阻塞调用线程，放到后台队列避免卡主线程
     let script = "tell application \"System Preferences\"\nactivate\nreveal pane id \"\(pane)\"\nend tell"
-    if let s = NSAppleScript(source: script) { var e: NSDictionary?; s.executeAndReturnError(&e) }
+    DispatchQueue.global(qos: .utility).async {
+        if let s = NSAppleScript(source: script) { var e: NSDictionary?; s.executeAndReturnError(&e) }
+    }
 }
 
 /// 触发系统辅助功能授权询问，并直跳系统设置「隐私与安全性 -> 辅助功能」界面
@@ -181,10 +199,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     // MARK: - UI 组件
 
-    let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    /// 懒初始化：仅在真正安装状态栏时创建，避免 XCTest 宿主进程也生成菜单栏图标
+    private var statusItem: NSStatusItem?
     var settingsWindow: NSWindow!
     private var popover: NSPopover?
     private var popoverHosting: NSHostingController<MenuBarPopoverView>?
+    private let popoverVisibility = PopoverVisibilityModel()
 
     /// 状态栏图标离散态（unlocked / connected / disconnected）：
     /// updateRSSI 每次快轮询采样都会调用 updateStatusBarIcon，但可视态只在离散档位间切换，
@@ -227,8 +247,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 UNUserNotificationCenter.current()
                     .removeDeliveredNotifications(withIdentifiers: [Self.pairingExpiredNotificationID])
             }
-            UNUserNotificationCenter.current()
-                .removeDeliveredNotifications(withIdentifiers: [Self.advertisementStaleNotificationID])
+            // 仅当先前确实投递过 stale 通知才发起移除 XPC（原实现每个 4 Hz 采样都查一次）
+            if hasNotifiedAdvertisementStale {
+                hasNotifiedAdvertisementStale = false
+                UNUserNotificationCenter.current()
+                    .removeDeliveredNotifications(withIdentifiers: [Self.advertisementStaleNotificationID])
+            }
         }
         // 连接态以「近期是否收到信号」为准，避免离开后菜单栏长期滞留 Connected
         let alive = rssi != nil && fun.isDeviceSignalAlive()
@@ -256,7 +280,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// 平稳在场期（每 0.5s 快轮询都会调用）直接跳过，消除无谓的每采样图形合成。
     @MainActor private func updateStatusBarIcon() {
         StatusProjection.shared.sync(from: manager)
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         let next: MenuBarIconState
         if manager.state.screen == .unlocked {
             next = .unlocked
@@ -332,6 +356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     static let pairingExpiredNotificationID = "funlock-pairing-expired"
     static let advertisementStaleNotificationID = "funlock-advertisement-stale"
     private var hasNotifiedPairingExpired = false
+    private var hasNotifiedAdvertisementStale = false
 
     /// 判断是否应当提示用户「设备长期无信号 / 系统蓝牙配对可能已失效」：
     /// 仅在系统清醒、屏幕已解锁、蓝牙开启、已绑定设备且本轮失联尚未提醒过时发送；
@@ -379,6 +404,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     @MainActor func deviceAdvertisementStale() {
         guard manager?.state.system != .sleeping else { return }
+        guard !hasNotifiedAdvertisementStale else { return }
+        hasNotifiedAdvertisementStale = true
         AppLog.info(.ble, "advertisementStaleWarn")
         let content = UNMutableNotificationContent()
         content.title = "FUnlock"
@@ -427,9 +454,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // 白名单分发：未知 identifier 只记日志 no-op——伪造的本地通知不得拉起浏览器
         switch id {
         case "funlock-update":
-            // 点击更新通知 → 触发下载安装
+            // 点击更新通知 → 触发下载安装；仅会话明确解锁时响应，防锁屏接触者触发
             DispatchQueue.main.async { [weak self] in
-                self?.checkForUpdates()
+                guard let self else { return }
+                let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+                if SystemInteractionService.sessionDictIndicatesUnlocked(dict) {
+                    self.checkForUpdates()
+                } else {
+                    AppLog.info(.app, "updateNotificationTapIgnored", [("reason", "sessionLocked")])
+                }
             }
         case FUnlockStateMachine.degradedNotificationID:
             // 点击降级通知 → 重置失败计数，恢复自动解锁
@@ -511,6 +544,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     /// 关闭设置窗口（× / ⌘W）：停扫并通知 UI 复位发现状态
     func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === permissionWindow {
+            permissionWindow = nil
+            return
+        }
         guard (notification.object as? NSWindow) === settingsWindow else { return }
         stopDiscoveryAndBroadcast()
         Task { @MainActor [weak self] in
@@ -553,7 +590,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         alert.messageText = "FUnlock"
         alert.informativeText = title
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: t("ok"))
         alert.runModal()
     }
 
@@ -564,6 +601,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     // MARK: - 全局快捷键注册
 
     func setupGlobalHotKey() {
+        // 幂等：重复调用不重复注册事件处理器/热键
+        guard hotKeyRef == nil, hotKeyEventHandler == nil else { return }
         // ⌘⇧L — Carbon RegisterEventHotKey
         let hotKeyID = EventHotKeyID(signature: OSType(0x4655_4C4B), id: 1) // 'FULK'
 
@@ -576,7 +615,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             1, &eventType, nil,
             &hotKeyEventHandler
         )
-        guard status1 == noErr else { return }
+        guard status1 == noErr else {
+            hotKeyEventHandler = nil
+            return
+        }
 
         let status2 = RegisterEventHotKey(
             UInt32(kVK_ANSI_L),
@@ -586,7 +628,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             0,
             &hotKeyRef
         )
-        guard status2 == noErr else { return }
+        guard status2 == noErr else {
+            // 注册失败时回收已安装的 handler，避免部分失败残留
+            if let handler = hotKeyEventHandler {
+                RemoveEventHandler(handler)
+                hotKeyEventHandler = nil
+            }
+            return
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -705,12 +754,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     /// 状态栏图标 + 设置窗口延迟初始化（菜单改为 NSPopover + SwiftUI）
     @MainActor private func setupStatusBarAndMenu() {
+        // 懒创建状态栏项：applicationDidFinishLaunching 已在 XCTest 宿主中提前返回，这里才真正安装
+        if statusItem == nil {
+            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        }
         // 延迟初始化设置窗口（避免 macOS Sequoia TCC 框架崩溃）
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.setupSettingsWindow()
         }
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             button.image = NSImage(named: "StatusBarDisconnected")
             button.target = self
             button.action = #selector(toggleMenuBarPopover(_:))
@@ -722,7 +775,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             manager: manager,
             fun: fun,
             onAction: { [weak self] action in self?.handleMenuBarAction(action) },
-            onResizeRequest: { [weak self] in self?.resizePopoverToFit() }
+            onResizeRequest: { [weak self] in self?.resizePopoverToFit() },
+            visibility: popoverVisibility
         ))
         popoverHosting = hosting
         if #available(macOS 13.0, *) { hosting.sizingOptions = .preferredContentSize }
@@ -742,16 +796,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     @MainActor @objc func toggleMenuBarPopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         AppLog.debug(.app, "toggleMenuBarPopover", [("sender", String(describing: sender))])
         guard let popover = self.popover else { return }
         if popover.isShown {
             popover.performClose(nil)
+            popoverVisibility.isVisible = false
             syncLiveProjectionVisibility()
         } else {
             let fit = popover.contentViewController?.view.fittingSize ?? .zero
             popover.contentSize = Self.popoverContentSize(for: fit)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popoverVisibility.isVisible = true
             syncLiveProjectionVisibility()
             popover.contentViewController?.view.window?.makeKey()
             NSApp.activate(ignoringOtherApps: true)
@@ -762,13 +818,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     @MainActor private func closeMenuBarPopover() {
         guard let popover, popover.isShown else { return }
         popover.performClose(nil)
+        popoverVisibility.isVisible = false
         syncLiveProjectionVisibility()
     }
 
     func popoverDidClose(_ notification: Notification) {
         Task { @MainActor [weak self] in
+            self?.popoverVisibility.isVisible = false
             self?.syncLiveProjectionVisibility()
         }
+    }
+    func popoverDidShow(_ notification: Notification) {
+        popoverVisibility.isVisible = true
     }
 
     /// 内容高度变化（暂停选项展开 / 恢复）时平滑跟随
@@ -778,6 +839,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         hosting.view.layoutSubtreeIfNeeded()
         let fit = hosting.view.fittingSize
         let targetSize = Self.popoverContentSize(for: fit)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            popover.contentSize = targetSize
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
             context.allowsImplicitAnimation = true
@@ -857,7 +922,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 if self.settingsWindow == nil { self.setupSettingsWindow() }
                 self.settingsWindow.center()
                 self.settingsWindow.makeKeyAndOrderFront(nil)
+                self.syncLiveProjectionVisibility()
                 NSApp.activate(ignoringOtherApps: true)
+            }
+            .store(in: &cancellables)
+
+        // 外观/强调色变化时使菜单栏图标缓存失效并重绘（绿色模板图标依赖 accent color）
+        // AppKit 无 effectiveAppearance 变更通知：用「应用激活」+ 全局外观偏好变更双通道覆盖
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.cachedMenuBarIconState = nil
+                self.updateStatusBarIcon()
+            }
+            .store(in: &cancellables)
+        dnc.publisher(for: NSNotification.Name("AppleColorPreferencesChangedNotification"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.cachedMenuBarIconState = nil
+                self.updateStatusBarIcon()
             }
             .store(in: &cancellables)
 
@@ -870,11 +955,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     /// 密码检查 + 辅助功能权限 + 开机自启动同步 + 权限面板 + 快捷键 + 用户干预监听
     @MainActor private func setupPermissionsAndPrivileges() {
-        // 密码检查
+        // 密码检查（异步弹窗，不阻塞 applicationDidFinishLaunching 完成 accessory/热键/档位装配）
         if fun.unlockRSSI != FUn.UNLOCK_DISABLED && !prefs.bool(forKey: "wakeWithoutUnlocking") {
-            let fetchResult = SecurityService.shared.fetchPassword()
-            if case .success(nil) = fetchResult {
-                SecurityService.shared.askPassword()
+            if !SecurityService.shared.hasStoredPassword() {
+                DispatchQueue.main.async {
+                    SecurityService.shared.askPassword()
+                }
             }
         }
 
@@ -927,8 +1013,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var permissionWindow: NSWindow?
 
     func showPermissionCheck() {
-        let ax = AXIsProcessTrusted()
-        let bt = (CBManager.authorization == .allowedAlways)
+        let permissions = PermissionStatus.current()
+        let ax = permissions.accessibility
+        let bt = permissions.bluetooth
         AppLog.info(.app, "permissionCheck", [("accessibility", "\(ax)"), ("bluetooth", "\(bt)")])
         if !ax || !bt {
             // 权限缺失：仅首次引导弹窗，之后转由设置窗口内的常驻提醒承担（避免每次启动打扰）
@@ -948,6 +1035,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             win.styleMask = [.titled, .closable]
             win.contentMinSize = NSSize(width: 420, height: 320)
             win.isReleasedWhenClosed = false
+            win.delegate = self
             win.center()
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

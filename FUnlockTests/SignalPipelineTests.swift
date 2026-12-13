@@ -673,4 +673,87 @@ final class LockPolicyCoordinatorTests: XCTestCase {
         XCTAssertLessThan(fun.getEffectiveRSSI(), -65,
                           "清除冻结后仍应衰减，保证真实离场由超时链兜底")
     }
+
+    func testHeartbeatDuringShallowIdleWarmWindowDoesNotForgeLastReceiveTime() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -70
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        fun.effectiveRSSI = -79.3
+        // 模拟 09:24 真实离场场景：最后样本停在浅衰落 -79.3（距深衰落 -80 只差 0.7 dB），
+        // 随后 BLE 断流，用户已停止输入 20s（isUserInputActive == false，但在 180s 浅衰落窗内）
+        let originalLastReceive = Date().addingTimeInterval(-5.0)
+        fun.lastReceiveTime = originalLastReceive
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 20 })
+
+        fun.handleHeartbeatTick()
+        // 等待 bleQueue 串行执行完 handleHeartbeatTick
+        let drained = expectation(description: "bleQueue drained")
+        fun.bleQueue.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2.0)
+
+        XCTAssertEqual(
+            fun.lastReceiveTime.timeIntervalSince1970,
+            originalLastReceive.timeIntervalSince1970,
+            accuracy: 0.001,
+            "15s–180s 浅衰落空闲保护期（inputActive=false）心跳不得伪造刷新 lastReceiveTime，否则离场断流衰减永远冻结且 signalTimeout 被饿死"
+        )
+        XCTAssertFalse(fun.scheduler.isScheduled(.lockConfirm),
+                       "断流未过免罚期、仍为浅衰落时暂不启动锁屏计时器")
+        fun.cancelHeartbeat()
+    }
+
+    func testHeartbeatStartsLockTimerOnceSilentShallowFadeDecaysToDeepFade() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -70
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        fun.effectiveRSSI = -79.3
+        // 断流 8s（超过 6s 免罚期）：-79.3 衰减 1.5 dB → -80.8（深度 10.8 ≥ 10.0 深衰落）
+        fun.lastReceiveTime = Date().addingTimeInterval(-8.0)
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 20 })
+
+        fun.handleHeartbeatTick()
+        let drained = expectation(description: "bleQueue drained")
+        fun.bleQueue.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2.0)
+
+        XCTAssertTrue(fun.scheduler.isScheduled(.lockConfirm),
+                      "断流后有效信号自然衰减到深衰落应突破 180s 浅衰落窗并启动锁屏计时器")
+        XCTAssertEqual(fun.lockTimerDuration, 4.0, accuracy: 0.001,
+                       "深衰落应使用 4s 快锁确认窗")
+        fun.scheduler.cancel(.lockConfirm)
+        fun.cancelHeartbeat()
+    }
+
+    func testHeartbeatStillRefreshesLastReceiveTimeWhenInputIsActivelyWarm() {
+        let fun = FUn()
+        fun.unlockRSSI = -55
+        fun.lockRSSI = -70
+        fun.proximityTimeout = 15
+        fun.presence = true
+        fun.lastProximityEventTime = .distantPast
+        fun.effectiveRSSI = -79.3
+        let originalLastReceive = Date().addingTimeInterval(-5.0)
+        fun.lastReceiveTime = originalLastReceive
+        // 15s 内真正在操作键鼠（isUserInputActive == true）仍应刷新基线防止误锁
+        fun.inputMonitor = InputActivityMonitor(activityWindow: 15, idleTimeProvider: { 5 })
+
+        fun.handleHeartbeatTick()
+        let drained = expectation(description: "bleQueue drained")
+        fun.bleQueue.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2.0)
+
+        XCTAssertGreaterThan(
+            fun.lastReceiveTime.timeIntervalSince(originalLastReceive),
+            4.0,
+            "15s 内键鼠活跃时心跳拦截仍应刷新 lastReceiveTime"
+        )
+        XCTAssertFalse(fun.scheduler.isScheduled(.lockConfirm))
+        fun.cancelHeartbeat()
+    }
 }

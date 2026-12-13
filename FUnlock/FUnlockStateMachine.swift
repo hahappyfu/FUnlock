@@ -146,11 +146,18 @@ final class FUnlockStateMachine {
     // MARK: - 重置状态
 
     func resetToActive(clearFailures: Bool = true) {
+        // 不清失败计数时保留 .degraded：防止屏幕唤醒被用作绕过暴力破解保护的途径
+        if currentState == .degraded && !clearFailures { return }
         currentState = .active
         if clearFailures {
             consecutiveFailures = 0
             failureCooldownDeadline = .distantPast  // 清除失败冷却
         }
+    }
+
+    /// 用户显式干预：退出 degraded/cooldown，但保留失败计数与冷却（防绕过）
+    func forceActivePreservingFailures() {
+        currentState = .active
     }
 
     // MARK: - 降级通知

@@ -377,7 +377,6 @@ class OrchestratorGatesTests: XCTestCase {
 
     /// 屏幕已解锁:所有决策记录之后的静默早退 — 无解锁决策、无任务调度
     func testScreenAlreadyUnlockedEarlyExitSilently() throws {
-        try skipIfHostSessionLocked()
         // 覆盖 setUp 的默认锁态：本用例专门验证「系统会话已解锁」静默早退
         SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 0] }
         SystemInteractionService.screensaverRunningProvider = { false }
@@ -398,7 +397,6 @@ class OrchestratorGatesTests: XCTestCase {
     /// ① 解锁通知先于 onDeviceApproached:用户已手动解锁,后到的靠近事件
     /// 在「屏幕已解锁」早退分支被静默忽略（Task 19 起不再进入冷却门控）
     func testUnlockNotificationArrivingBeforeDeviceApproach() throws {
-        try skipIfHostSessionLocked()
         // 覆盖 setUp 的默认锁态：解锁通知先到，后续应为已解锁会话
         SystemInteractionService.sessionDictProvider = { ["CGSSessionScreenIsLocked": 0] }
         SystemInteractionService.screensaverRunningProvider = { false }

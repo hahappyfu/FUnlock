@@ -5,8 +5,12 @@
 	<key>destination</key>
 	<string>export</string>
 	<key>method</key>
-	<string>mac-application</string>
+	<string>developer-id</string>
+	<key>teamID</key>
+	<string>JJYCS98SHK</string>
 	<key>signingStyle</key>
-	<string>automatic</string>
+	<string>manual</string>
+	<key>signingCertificate</key>
+	<string>Developer ID Application</string>
 </dict>
 </plist>

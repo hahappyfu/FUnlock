@@ -1,9 +1,10 @@
 // ScenariosSettingsView.swift
-// Tab 3：场景与配置 —— 原生 Form(.grouped)：配置档 / Wi-Fi 绑定 / 事件与自动化 / 高级
+// Tab 3：场景与配置 —— 原生 Form(.grouped)：配置档 / Wi-Fi 绑定 / 事件脚本 / 内置动作 / 快捷指令 / 高级
 
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import FUnlockUI
 
 struct ScenariosSettingsView: View {
     var manager: FUnManager
@@ -19,17 +20,21 @@ struct ScenariosSettingsView: View {
 
     @State private var profileManager = ProfileManager.shared
     @State private var showAddProfile = false
-    @State private var showDeleteProfile = false
     @State private var newProfileName = ""
-    @State private var showImportAllConfirm = false
     @State private var pendingImportJSON: String? = nil
     @State private var wifiHint: String? = nil
     @State private var scriptConfigured = false
     @State private var showAdvanced = false
     @State private var shortcutChecks: [String: ShortcutCheck] = [:]
+    @State private var confirmAction: ConfirmAction?
 
     private enum ShortcutCheck {
         case checking, found, notFound
+    }
+    /// 删除/导入共用一个 alert，避免多个 .alert 叠放互相抢占
+    private enum ConfirmAction: String, Identifiable {
+        case deleteProfile, importAll
+        var id: String { rawValue }
     }
 
     private struct EventItem: Identifiable {
@@ -39,10 +44,10 @@ struct ScenariosSettingsView: View {
     }
 
     private let events: [EventItem] = [
-        EventItem(name: "away", icon: "lock.fill"),
+        EventItem(name: "away", icon: "lock"),
         EventItem(name: "lost", icon: "wifi.slash"),
-        EventItem(name: "unlocked", icon: "lock.open.fill"),
-        EventItem(name: "intruded", icon: "hand.raised.fill")
+        EventItem(name: "unlocked", icon: "lock.open"),
+        EventItem(name: "intruded", icon: "hand.raised")
     ]
 
     private var activeProfile: Profile { profileManager.activeProfile }
@@ -51,7 +56,9 @@ struct ScenariosSettingsView: View {
         Form {
             profilesSection
             wifiSection
-            automationSection
+            scriptSection
+            builtinActionsSection
+            shortcutsSection
             advancedSection
         }
         .formStyle(.grouped)
@@ -59,9 +66,10 @@ struct ScenariosSettingsView: View {
         .alert(t("profile_add"), isPresented: $showAddProfile) {
             TextField(t("profile_name_placeholder"), text: $newProfileName)
             Button(t("ok")) {
-                guard !newProfileName.isEmpty else { return }
+                let name = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
                 profileManager.saveCurrentAsProfile(
-                    name: newProfileName,
+                    name: name,
                     lockRSSI: manager.lockRSSI,
                     unlockRSSI: manager.unlockRSSI
                 )
@@ -70,22 +78,29 @@ struct ScenariosSettingsView: View {
         } message: {
             Text(t("profile_add_hint"))
         }
-        .alert(t("profile_delete_confirm"), isPresented: $showDeleteProfile) {
-            Button(t("ok"), role: .destructive) {
-                let id = profileManager.activeProfileID
-                profileManager.activeProfileID = "default"
-                profileManager.deleteProfile(id: id)
-                profileManager.applyActiveProfile(to: manager)
+        .alert(item: $confirmAction) { action in
+            switch action {
+            case .deleteProfile:
+                return Alert(
+                    title: Text(t("profile_delete_confirm")),
+                    message: Text(t("profile_delete_hint")),
+                    primaryButton: .destructive(Text(t("ok"))) {
+                        let id = profileManager.activeProfileID
+                        profileManager.activeProfileID = "default"
+                        profileManager.deleteProfile(id: id)
+                        profileManager.applyActiveProfile(to: manager)
+                        ProfileAutoSwitcher.shared.reconcileCurrentSSID()
+                    },
+                    secondaryButton: .cancel(Text(t("cancel")))
+                )
+            case .importAll:
+                return Alert(
+                    title: Text(t("settings_import_all_confirm")),
+                    message: Text(t("settings_import_all_confirm_desc")),
+                    primaryButton: .destructive(Text(t("ok"))) { applyPendingImport() },
+                    secondaryButton: .cancel(Text(t("cancel"))) { pendingImportJSON = nil }
+                )
             }
-            Button(t("cancel"), role: .cancel) {}
-        } message: {
-            Text(t("profile_delete_hint"))
-        }
-        .alert(t("settings_import_all_confirm"), isPresented: $showImportAllConfirm) {
-            Button(t("ok"), role: .destructive) { applyPendingImport() }
-            Button(t("cancel"), role: .cancel) { pendingImportJSON = nil }
-        } message: {
-            Text(t("settings_import_all_confirm_desc"))
         }
     }
 
@@ -99,7 +114,7 @@ struct ScenariosSettingsView: View {
                 }
             }
 
-            HStack(spacing: FUnlockTheme.Space.xs) {
+            HStack(spacing: FUnlockDesign.Space.xs) {
                 Button {
                     newProfileName = ""
                     showAddProfile = true
@@ -110,7 +125,7 @@ struct ScenariosSettingsView: View {
 
                 if profileManager.activeProfileID != "default" {
                     Button(role: .destructive) {
-                        showDeleteProfile = true
+                        confirmAction = .deleteProfile
                     } label: {
                         Label(t("profile_delete"), systemImage: "trash")
                     }
@@ -135,7 +150,7 @@ struct ScenariosSettingsView: View {
         )
     }
 
-    // MARK: - Wi-Fi 绑定（收敛旧的 pauseOnWiFi）
+    // MARK: - Wi-Fi 绑定
 
     private var wifiSection: some View {
         Section {
@@ -144,9 +159,12 @@ struct ScenariosSettingsView: View {
                 Picker(t("profile_binding_action"), selection: Binding(
                     get: { activeProfile.pauseWhenMatched },
                     set: { pause in
-                        profileManager.setSSIDBinding(profileID: activeProfile.id,
-                                                     ssid: ssid,
-                                                     pauseWhenMatched: pause)
+                        profileManager.setSSIDBinding(
+                            profileID: activeProfile.id,
+                            ssid: ssid,
+                            pauseWhenMatched: pause
+                        )
+                        ProfileAutoSwitcher.shared.reconcileCurrentSSID()
                     }
                 )) {
                     Text(t("profile_action_switch")).tag(false)
@@ -154,9 +172,12 @@ struct ScenariosSettingsView: View {
                 }
                 HStack {
                     Button(role: .destructive) {
-                        profileManager.setSSIDBinding(profileID: activeProfile.id,
-                                                     ssid: nil,
-                                                     pauseWhenMatched: false)
+                        profileManager.setSSIDBinding(
+                            profileID: activeProfile.id,
+                            ssid: nil,
+                            pauseWhenMatched: false
+                        )
+                        ProfileAutoSwitcher.shared.reconcileCurrentSSID()
                     } label: {
                         Label(t("profile_clear_binding"), systemImage: "xmark.circle")
                     }
@@ -164,16 +185,16 @@ struct ScenariosSettingsView: View {
                     Spacer(minLength: 0)
                 }
             } else {
-                Text(t("profile_not_bound"))
-                    .foregroundStyle(.secondary)
                 HStack {
+                    Text(t("profile_not_bound"))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
                     Button {
                         bindCurrentWiFi()
                     } label: {
                         Label(t("profile_bind_current_wifi"), systemImage: "wifi")
                     }
                     .buttonStyle(.bordered)
-                    Spacer(minLength: 0)
                 }
             }
             if let hint = wifiHint {
@@ -200,93 +221,110 @@ struct ScenariosSettingsView: View {
                 wifiHint = t("wifi_unavailable")
                 return
             }
-            profileManager.setSSIDBinding(profileID: profile.id,
-                                         ssid: ssid,
-                                         pauseWhenMatched: profile.pauseWhenMatched)
+            profileManager.setSSIDBinding(
+                profileID: profile.id,
+                ssid: ssid,
+                pauseWhenMatched: profile.pauseWhenMatched
+            )
             wifiHint = nil
         }
     }
 
-    // MARK: - 事件与自动化
+    // MARK: - 事件脚本
 
-    private var automationSection: some View {
+    private var scriptSection: some View {
         Section {
-            HStack(spacing: FUnlockTheme.Space.xs) {
-                Label(t("automation_title"), systemImage: "terminal")
-                Spacer(minLength: 0)
-                Button {
-                    openEventDirectory()
-                } label: {
-                    Label(t("automation_open_folder"), systemImage: "folder")
+            VStack(alignment: .leading, spacing: FUnlockDesign.Space.xs) {
+                HStack(spacing: FUnlockDesign.Space.xs) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t("automation_title"))
+                        Text(scriptConfigured ? t("automation_configured") : t("automation_not_configured"))
+                            .font(.caption)
+                            .foregroundStyle(scriptConfigured ? UITone.safe.textColor : FUnlockDesign.Text.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        openEventDirectory()
+                    } label: {
+                        Label(t("automation_open_folder"), systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            Text(scriptConfigured ? t("automation_configured") : t("automation_not_configured"))
-                .font(.caption)
-                .foregroundStyle(scriptConfigured
-                                 ? FUnlockTheme.State.safeText.color
-                                 : Color.secondary)
-            Text(t("automation_hint"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading),
-                                GridItem(.flexible(), alignment: .leading)],
-                      spacing: FUnlockTheme.Space.xs) {
-                ForEach(events) { event in
-                    eventTag(event)
+
+                Text(t("automation_hint"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), alignment: .leading),
+                        GridItem(.flexible(), alignment: .leading)
+                    ],
+                    spacing: 6
+                ) {
+                    ForEach(events) { event in
+                        eventTag(event)
+                    }
                 }
+                .padding(.top, 2)
             }
-
-            Divider()
-
-            // 内置动作
-            Text(t("automation_actions"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            toggleRow(t("auto_mute_on_lock"), t("auto_mute_on_lock_desc"), $autoMuteOnLock)
-            toggleRow(t("unlock_sound"), t("unlock_sound_desc"), $unlockSoundEnabled)
-
-            Divider()
-
-            // 快捷指令
-            ForEach(events) { event in
-                shortcutRow(event)
-            }
-            Text(t("shortcut_hint"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 2)
         } header: {
             Text(t("settings_section_automation"))
         }
     }
 
-    private func toggleRow(_ title: String, _ subtitle: String, _ isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    // MARK: - 内置动作
+
+    private var builtinActionsSection: some View {
+        Section {
+            SettingToggleRow(
+                title: t("auto_mute_on_lock"),
+                subtitle: t("auto_mute_on_lock_desc"),
+                isOn: $autoMuteOnLock
+            )
+            SettingToggleRow(
+                title: t("unlock_sound"),
+                subtitle: t("unlock_sound_desc"),
+                isOn: $unlockSoundEnabled
+            )
+        } header: {
+            Text(t("automation_actions"))
         }
-        .toggleStyle(.switch)
+    }
+
+    // MARK: - 快捷指令
+
+    private var shortcutsSection: some View {
+        Section {
+            ForEach(events) { event in
+                shortcutRow(event)
+            }
+        } header: {
+            Text(t("settings_section_shortcuts"))
+        } footer: {
+            Text(t("shortcut_hint"))
+        }
     }
 
     private func shortcutRow(_ event: EventItem) -> some View {
-        HStack(spacing: FUnlockTheme.Space.xs) {
+        LabeledContent {
+            HStack(spacing: FUnlockDesign.Space.xs) {
+                TextField(t("shortcut_placeholder"), text: shortcutBinding(event.name))
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: shortcutBinding(event.name).wrappedValue) { _, _ in
+                        // 编辑后旧的校验结果已失效
+                        shortcutChecks[event.name] = nil
+                    }
+                Button(t("shortcut_verify")) { verifyShortcut(event.name) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                shortcutBadge(event.name)
+            }
+        } label: {
             Label(t("shortcut_\(event.name)"), systemImage: event.icon)
-                .font(.footnote)
-                .frame(width: 170, alignment: .leading)
-            TextField(t("shortcut_placeholder"), text: shortcutBinding(event.name))
-                .textFieldStyle(.roundedBorder)
-            Button(t("shortcut_verify")) { verifyShortcut(event.name) }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            shortcutBadge(event.name)
         }
     }
 
@@ -316,11 +354,11 @@ struct ScenariosSettingsView: View {
             ProgressView().controlSize(.small)
         case .some(.found):
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(FUnlockTheme.State.safeText.color)
+                .foregroundStyle(UITone.safe.textColor)
                 .help(t("shortcut_found"))
         case .some(.notFound):
             Image(systemName: "xmark.circle.fill")
-                .foregroundStyle(FUnlockTheme.State.dangerText.color)
+                .foregroundStyle(UITone.danger.textColor)
                 .help(t("shortcut_not_found"))
         case .none:
             EmptyView()
@@ -329,23 +367,19 @@ struct ScenariosSettingsView: View {
 
     private func eventTag(_ event: EventItem) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: event.icon)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 14)
             Text(t("event_\(event.name)"))
                 .font(.caption)
-                .foregroundStyle(.primary)
+                .foregroundStyle(.secondary)
             Spacer(minLength: 4)
             Text("$1=\(event.name)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: FUnlockTheme.Radius.sm)
-                .fill(FUnlockTheme.Surface.well.color)
+            RoundedRectangle(cornerRadius: FUnlockDesign.Radius.sm, style: .continuous)
+                .fill(FUnlockDesign.Surface.well)
         )
     }
 
@@ -354,24 +388,19 @@ struct ScenariosSettingsView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup(isExpanded: $showAdvanced) {
-                Toggle(isOn: Binding(
-                    get: { passiveMode },
-                    set: { value in
-                        passiveMode = value
-                        manager.setPassiveMode(value)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("passive_mode"))
-                        Text(t("passive_mode_desc"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingToggleRow(
+                    title: t("passive_mode"),
+                    subtitle: t("passive_mode_desc"),
+                    isOn: Binding(
+                        get: { passiveMode },
+                        set: { value in
+                            passiveMode = value
+                            manager.setPassiveMode(value)
+                        }
+                    )
+                )
 
-                HStack(spacing: FUnlockTheme.Space.xs) {
+                HStack(spacing: FUnlockDesign.Space.xs) {
                     Button { importProfiles() } label: {
                         Label(t("profile_import"), systemImage: "arrow.down.doc")
                     }
@@ -383,25 +412,26 @@ struct ScenariosSettingsView: View {
                     Spacer(minLength: 0)
                 }
 
-                Text(t("settings_backup_desc"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: FUnlockDesign.Space.xs) {
+                    Text(t("settings_backup_desc"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: FUnlockTheme.Space.xs) {
-                    Button { exportAllSettings() } label: {
-                        Label(t("settings_export_all"), systemImage: "arrow.up.doc")
+                    HStack(spacing: FUnlockDesign.Space.xs) {
+                        Button { exportAllSettings() } label: {
+                            Label(t("settings_export_all"), systemImage: "arrow.up.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        Button { importAllSettings() } label: {
+                            Label(t("settings_import_all"), systemImage: "arrow.down.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.bordered)
-                    Button { importAllSettings() } label: {
-                        Label(t("settings_import_all"), systemImage: "arrow.down.doc")
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer(minLength: 0)
                 }
             } label: {
                 Text(t("settings_section_advanced"))
-                    .font(.headline)
             }
         }
     }
@@ -477,7 +507,7 @@ struct ScenariosSettingsView: View {
             guard response == .OK, let url = panel.url,
                   let content = try? String(contentsOf: url, encoding: .utf8) else { return }
             pendingImportJSON = content
-            showImportAllConfirm = true
+            confirmAction = .importAll
         }
     }
 
@@ -490,6 +520,9 @@ struct ScenariosSettingsView: View {
             return
         }
         profileManager.load()
+        passiveMode = ConfigStore.shared.get("passiveMode", fallback: passiveMode)
+        manager.setPassiveMode(passiveMode)
+        ProfileAutoSwitcher.shared.reconcileCurrentSSID()
         // 阈值以导入文件为准：先 setUnlockRSSI（会联动 lock），再用导入的 lock 覆盖
         manager.setUnlockRSSI(ConfigStore.shared.get("unlockRSSI", fallback: manager.unlockRSSI))
         manager.setLockRSSI(ConfigStore.shared.get("lockRSSI", fallback: manager.lockRSSI))
@@ -515,6 +548,7 @@ struct ScenariosSettingsView: View {
         var isDir: ObjCBool = false
         scriptConfigured = FileManager.default.fileExists(atPath: eventScriptURL.path, isDirectory: &isDir)
             && !isDir.boolValue
+            && FileManager.default.isExecutableFile(atPath: eventScriptURL.path)
     }
 
     private func openEventDirectory() {

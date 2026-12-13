@@ -549,7 +549,7 @@ final class ProfileSentinelAndCalibrationTests: XCTestCase {
     override func setUp() {
         super.setUp()
         // setUnlockRSSI/setLockRSSI 硬编码写生产域：快照恢复，避免污染用户真实阈值
-        let snapshot = ConfigKeySnapshot(keys: ["unlockRSSI", "lockRSSI"])
+        let snapshot = ConfigKeySnapshot(keys: ["unlockRSSI", "lockRSSI", "profiles", "activeProfileID"])
         addTeardownBlock { snapshot.restore() }
     }
 

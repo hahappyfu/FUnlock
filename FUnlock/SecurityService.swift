@@ -33,22 +33,52 @@ final class SecurityService: Sendable {
     /// Store password in Keychain. Returns nil on success, error message on failure.
     @discardableResult
     func storePassword(_ password: String) -> String? {
-        guard let pw = password.data(using: .utf8) else { return "encoding error" }
-        let query: [String: Any] = [
+        guard var pw = password.data(using: .utf8) else { return "encoding error" }
+        defer {
+            pw.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress {
+                    funlock_secureZero(base, raw.count)
+                }
+            }
+        }
+        let deleteQuery: [String: Any] = [
             String(kSecClass): kSecClassGenericPassword,
             String(kSecAttrAccount): NSUserName(),
             String(kSecAttrService): serviceName,
-            String(kSecAttrLabel): "FUnlock",
-            String(kSecAttrAccessible): kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            String(kSecValueData): pw,
         ]
-        SecItemDelete(query as CFDictionary)
-        let status = SecItemAdd(query as CFDictionary, nil)
+        SecItemDelete(deleteQuery as CFDictionary)
+        var addQuery = deleteQuery
+        addQuery[String(kSecAttrLabel)] = "FUnlock"
+        addQuery[String(kSecAttrAccessible)] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        addQuery[String(kSecValueData)] = pw
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             let err = SecCopyErrorMessageString(status, nil)
             return err as String? ?? "Status \(status)"
         }
         return nil
+    }
+
+    /// 仅校验 Keychain 中是否已存密码（使用 kSecReturnAttributes，不取回密码明文或生成 String）
+    @MainActor
+    func hasStoredPassword() -> Bool {
+        if let override = Self.fetchPasswordOverride {
+            switch override() {
+            case .success(let pw?):
+                return !pw.isEmpty
+            case .success(nil), .failure:
+                return false
+            }
+        }
+        let query: [String: Any] = [
+            String(kSecClass): kSecClassGenericPassword,
+            String(kSecAttrAccount): NSUserName(),
+            String(kSecAttrService): serviceName,
+            String(kSecReturnAttributes): true as CFBoolean,
+            String(kSecMatchLimit): kSecMatchLimitOne,
+        ]
+        var item: AnyObject?
+        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
     }
 
     /// Fetch password from Keychain as managed UTF-16 buffer (zeroes source UTF-8 Data immediately).
@@ -188,8 +218,7 @@ final class SecurityService: Sendable {
     ///    仅标记 hasPendingPasswordChange，由 onUnlock 在解锁后消费再弹确认
     @MainActor
     func handlePasswordChanged() {
-        if case .failure = fetchPassword() { return }
-        if case .success(nil) = fetchPassword() { return }
+        guard hasStoredPassword() else { return }
         if isSessionLocked {
             AppLog.info(.app, "passwordChangeDeferred", [("reason", "sessionLocked")])
             hasPendingPasswordChange = true
@@ -239,6 +268,7 @@ final class SecurityService: Sendable {
         txt.becomeFirstResponder()
         NSApp.activate(ignoringOtherApps: true)
         let response = msg.runModal()
+        defer { txt.stringValue = "" }
         if response == .alertFirstButtonReturn {
             // 空密码会覆盖 Keychain 中已有的正确密码：直接忽略
             guard Self.shouldAcceptPassword(txt.stringValue) else { return }

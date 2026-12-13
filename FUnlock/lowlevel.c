@@ -52,30 +52,50 @@ void funlock_releasePresenceKeepAlive(void) {
 
 void funlock_wakeDisplay(void)
 {
+    // 仅锁内交换 ID，IOPMAssertion* 系统 IPC 全部移到锁外，避免电源管理卡顿拖住其他线程
     os_unfair_lock_lock(&assertionLock);
+    IOPMAssertionID oldWake = wakeAssertionID;
+    IOPMAssertionID oldPrevent = preventSleepAssertionID;
+    wakeAssertionID = 0;
+    preventSleepAssertionID = 0;
+    os_unfair_lock_unlock(&assertionLock);
+
     // 释放前一个未释放的 assertion
-    if (wakeAssertionID != 0) {
-        IOPMAssertionRelease(wakeAssertionID);
-        wakeAssertionID = 0;
+    if (oldWake != 0) {
+        IOPMAssertionRelease(oldWake);
     }
-    if (preventSleepAssertionID != 0) {
-        IOPMAssertionRelease(preventSleepAssertionID);
-        preventSleepAssertionID = 0;
+    if (oldPrevent != 0) {
+        IOPMAssertionRelease(oldPrevent);
     }
 
+    IOPMAssertionID newWake = 0;
+    IOPMAssertionID newPrevent = 0;
     // 方式1: 声明用户活动（主动点亮已休眠显示器）
     IOPMAssertionDeclareUserActivity(
         CFSTR("FUnlock Wake Activity"),
         kIOPMUserActiveLocal,
-        &wakeAssertionID);
+        &newWake);
 
     // 方式2: 创建强断言防止再次闲置休眠
     IOPMAssertionCreateWithName(
         kIOPMAssertionTypePreventUserIdleDisplaySleep,
         kIOPMAssertionLevelOn,
         CFSTR("FUnlock Keep Awake"),
-        &preventSleepAssertionID);
+        &newPrevent);
+
+    os_unfair_lock_lock(&assertionLock);
+    IOPMAssertionID displacedWake = wakeAssertionID;
+    IOPMAssertionID displacedPrevent = preventSleepAssertionID;
+    wakeAssertionID = newWake;
+    preventSleepAssertionID = newPrevent;
     os_unfair_lock_unlock(&assertionLock);
+
+    if (displacedWake != 0) {
+        IOPMAssertionRelease(displacedWake);
+    }
+    if (displacedPrevent != 0) {
+        IOPMAssertionRelease(displacedPrevent);
+    }
 
     // 方式3: 通过 IORegistry 直接唤醒显示器（深层兜底，Intel 平台）
     io_registry_entry_t reg = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources/IODisplayWrangler");

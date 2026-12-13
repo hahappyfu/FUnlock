@@ -135,27 +135,39 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
     }
 
     func scanForPeripherals() {
-        // 优化：根据当前模式动态决定 AllowDuplicates。
-        // monitoredUUID/passiveMode/currentScanAllowDuplicates 均为跨线程共享状态
-        // （主线程写 vs bleQueue 读），统一锁内快照并锁内完成 AllowDuplicates 状态置换
-        let (restartNeeded, allowDuplicates): (Bool, Bool) = lock.withLock {
-            let duplicates = computeAllowDuplicatesLocked()
-            // 参数没变且正在扫描，跳过重启
-            if centralMgr.isScanning && currentScanAllowDuplicates == duplicates {
-                return (false, duplicates)
+        // 统一序列化到 bleQueue：CBCentralManager 调用与 isScanning 状态读写同线程，
+        // 避免主线程与 didDiscover 回调并发置换扫描参数
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.centralMgr.state == .poweredOn else { return }
+            let shouldStop = self.lock.withLock { !self.scanMode && self.monitoredUUID == nil }
+            if shouldStop {
+                self.lock.withLock { self.currentScanAllowDuplicates = false }
+                self.centralMgr.stopScan()
+                return
             }
-            currentScanAllowDuplicates = duplicates
-            return (true, duplicates)
+            // 根据当前模式动态决定 AllowDuplicates。
+            // monitoredUUID/passiveMode/currentScanAllowDuplicates 均为跨线程共享状态，
+            // 统一锁内快照并锁内完成 AllowDuplicates 状态置换
+            let (restartNeeded, allowDuplicates): (Bool, Bool) = self.lock.withLock {
+                let duplicates = self.computeAllowDuplicatesLocked()
+                // 参数没变且正在扫描，跳过重启
+                if self.centralMgr.isScanning && self.currentScanAllowDuplicates == duplicates {
+                    return (false, duplicates)
+                }
+                self.currentScanAllowDuplicates = duplicates
+                return (true, duplicates)
+            }
+            guard restartNeeded else { return }
+            // 参数变了，需要先停再启
+            if self.centralMgr.isScanning {
+                self.centralMgr.stopScan()
+            }
+            let options: [String: Any] = allowDuplicates
+                ? [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                : [:]
+            self.centralMgr.scanForPeripherals(withServices: nil, options: options)
         }
-        guard restartNeeded else { return }
-        // 参数变了，需要先停再启
-        if centralMgr.isScanning {
-            centralMgr.stopScan()
-        }
-        let options: [String: Any] = allowDuplicates
-            ? [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-            : [:]
-        centralMgr.scanForPeripherals(withServices: nil, options: options)
     }
 
     func startScanning() {
@@ -171,7 +183,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
         let activeScheduled = host?.scheduler.isScheduled(.activePoll) == true
         return lock.withLock {
             if monitoredUUID == nil { return true }
-            if !passiveMode && activeScheduled { return true }
+            if !passiveMode && monitoredBinding?.transport != .advertisementOnly && activeScheduled { return true }
             return false
         }
     }
@@ -333,8 +345,9 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
             }
             // P1-5: SQLite 查询移出 UnfairLock 临界区——入参 peripheral 为局部变量，
             // 进锁前预查（getLEDeviceInfoFromUUID 内部取 leDbLock 并做磁盘 I/O），
-            // 锁内仅剩纯内存赋值；多余查询仅落在已有设备/低于门限路径，成本可忽略
-            let leInfo = getLEDeviceInfoFromUUID(peripheral.identifier.description)
+            // 锁内仅剩纯内存赋值；已知设备跳过重复查询
+            let isKnownDevice = lock.withLock { devices[peripheral.identifier] != nil }
+            let leInfo = isKnownDevice ? nil : getLEDeviceInfoFromUUID(peripheral.identifier.description)
             // Device 字段的创建/更新/比较统一在锁内完成（修复锁外写/锁内读竞态）；
             // 锁外仅执行 CoreBluetooth 调用与快照派发
             let (device, isNew, passedThreshold): (Device, Bool, Bool) = lock.withLock {
@@ -356,7 +369,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                     return (existing, false, false)
                 }
                 let d = Device(uuid: peripheral.identifier)
-                if rssi >= thresholdRSSI {
+                if rssi >= thresholdRSSI, devices.count < 64 {
                     d.peripheral = peripheral
                     d.rssi = rssi
                     d.advData = advertisementData["kCBAdvDataManufacturerData"] as? Data
@@ -407,7 +420,10 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, @unchecked Sendable 
                     }
                 }
             }
-            resetScanTimer(device: device, timeout: scanTimerTimeout)
+            // 仅对已入库设备或已通过门限的新设备维持发现超时；低于门限的拒绝项不排期
+            if !isNew || passedThreshold {
+                resetScanTimer(device: device, timeout: scanTimerTimeout)
+            }
         }
     }
 

@@ -21,8 +21,21 @@ class WiFiMonitor: NSObject, CLLocationManagerDelegate, CWEventDelegate {
     private(set) var cachedSSID: String?
     /// SSID / 电源 / 链路变化回调（~1s 去抖后，主线程）
     var onSSIDChange: ((String?) -> Void)?
+    /// 多播观察者：用于延迟锁屏补锁等事件驱动路径，避免与 onSSIDChange 单槽互相覆盖
+    private var ssidChangeObservers: [UUID: (String?) -> Void] = [:]
     private var debounceTask: Task<Void, Never>?
     private var debounceGeneration: UInt64 = 0
+
+    @discardableResult
+    func addSSIDChangeObserver(_ observer: @escaping (String?) -> Void) -> UUID {
+        let token = UUID()
+        ssidChangeObservers[token] = observer
+        return token
+    }
+
+    func removeSSIDChangeObserver(_ token: UUID) {
+        ssidChangeObservers.removeValue(forKey: token)
+    }
 
     override private init() {
         super.init()
@@ -78,6 +91,9 @@ class WiFiMonitor: NSObject, CLLocationManagerDelegate, CWEventDelegate {
                 guard let self else { return }
                 self.cachedSSID = ssid
                 self.onSSIDChange?(ssid)
+                for observer in self.ssidChangeObservers.values {
+                    observer(ssid)
+                }
             }
         }
     }

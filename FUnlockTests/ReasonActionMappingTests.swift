@@ -17,7 +17,8 @@ final class ReasonActionMappingTests: XCTestCase {
         XCTAssertEqual(DecisionReason.stateMachineBlocked.action, .resetStateMachine)
         XCTAssertEqual(DecisionReason.manualLockActive.action, .goToTab("lock"))
         XCTAssertEqual(DecisionReason.wifiPaused.action, .goToTab("network"))
-        XCTAssertEqual(DecisionReason.unlockDisabled.action, .goToTab("unlock"))
+        XCTAssertEqual(DecisionReason.unlockDisabled.action, .goToTab("overview"))
+        XCTAssertEqual(DecisionReason.signalBelowLockThreshold.action, .goToTab("overview"))
         XCTAssertNil(DecisionReason.noPresence.action)
         XCTAssertNil(DecisionReason.unlockSuccess.action)
     }

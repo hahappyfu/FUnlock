@@ -1,4 +1,5 @@
 import Cocoa
+import Security
 
 enum UpdateInstaller {
     enum InstallError: LocalizedError {
@@ -6,13 +7,15 @@ enum UpdateInstaller {
         case processLaunchFailed
         case signatureInvalid
         case teamIdMismatch
+        case targetNotWritable
 
         var errorDescription: String? {
             switch self {
-            case .scriptCreationFailed: return "安装脚本创建失败"
-            case .processLaunchFailed: return "安装脚本启动失败"
-            case .signatureInvalid: return "下载的应用签名验证失败"
-            case .teamIdMismatch: return "下载应用的开发者身份校验失败"
+            case .scriptCreationFailed: return t("update_err_script_creation")
+            case .processLaunchFailed: return t("update_err_script_launch")
+            case .signatureInvalid: return t("update_err_signature_invalid")
+            case .teamIdMismatch: return t("update_err_team_mismatch")
+            case .targetNotWritable: return t("update_err_target_not_writable")
             }
         }
     }
@@ -23,26 +26,44 @@ enum UpdateInstaller {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// 构造安装脚本：先复制到同卷 staging，cp 退出码检查成功后才移除旧版并原子 mv 替换
-    ///（供单元测试断言结构；路径以单引号安全转义嵌入）
-    static func makeInstallScript(appPath: URL) -> String {
+    /// 构造安装脚本：使用固定系统工具路径复制至 staging 并备份旧版，替换失败时自动回滚
+    ///（供单元测试断言结构；路径以单引号安全转义嵌入，兼容自定义安装位置）
+    static func makeInstallScript(
+        appPath: URL,
+        targetApp: URL = URL(fileURLWithPath: "/Applications/FUnlock.app")
+    ) -> String {
         let updateDir = appPath.deletingLastPathComponent()
+        let appAssignment = targetApp.path == "/Applications/FUnlock.app"
+            ? "\"/Applications/FUnlock.app\""
+            : shellQuote(targetApp.path)
+        let stagingAssignment = targetApp.path == "/Applications/FUnlock.app"
+            ? "\"/Applications/FUnlock.app.staging\""
+            : shellQuote(targetApp.path + ".staging")
         return """
         #!/bin/bash
+        export PATH="/bin:/usr/bin"
         sleep 2
-        APP="/Applications/FUnlock.app"
+        APP=\(appAssignment)
         UPDATE=\(shellQuote(appPath.path))
-        STAGING="/Applications/FUnlock.app.staging"
+        STAGING=\(stagingAssignment)
+        BACKUP="$APP.backup.$$"
 
         if [ -d "$UPDATE" ]; then
             rm -rf "$STAGING"
-            # 先复制到临时位置（与目标同卷，mv 为原子操作）；ditto 保留签名扩展属性；失败立即退出保留旧版
             if ditto "$UPDATE" "$STAGING"; then
-                rm -rf "$APP"               # 复制成功后才动旧版
-                mv "$STAGING" "$APP"
-                open "$APP"
+                [ -e "$APP" ] && ditto "$APP" "$BACKUP"
+                rm -rf "$APP"
+                if mv "$STAGING" "$APP"; then
+                    rm -rf "$BACKUP"
+                    open "$APP"
+                else
+                    [ -e "$BACKUP" ] && mv "$BACKUP" "$APP"
+                    rm -rf \(shellQuote(updateDir.path))
+                    exit 1
+                fi
             else
-                rm -rf "$STAGING"           # 复制失败，清理 staging，旧版保留不动
+                rm -rf "$STAGING"
+                rm -rf \(shellQuote(updateDir.path))
                 exit 1
             fi
         fi
@@ -50,38 +71,54 @@ enum UpdateInstaller {
         """
     }
 
+    static func installAsync(
+        appPath: URL,
+        completion: @escaping @MainActor (Result<Void, Error>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try install(appPath: appPath) }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
     /// 校验代码签名后，生成安装脚本并启动，然后退出 app
     static func install(appPath: URL) throws {
-        // 代码签名校验
-        let codesign = Process()
-        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        codesign.arguments = ["--verify", "--deep", "--strict", appPath.path]
-        codesign.standardOutput = FileHandle.nullDevice
-        codesign.standardError = FileHandle.nullDevice
-        try codesign.run()
-        codesign.waitUntilExit()
-        guard codesign.terminationStatus == 0 else {
+        // 使用 Security.framework 严格校验代码签名链、Bundle ID 与签发 TeamID（防 ad-hoc/自签名与文本注入绕过）
+        guard let installedIdentity = extractSignedIdentity(from: Bundle.main.bundleURL),
+              let downloadedIdentity = extractSignedIdentity(from: appPath) else {
+            throw InstallError.teamIdMismatch
+        }
+        guard installedIdentity.teamId == downloadedIdentity.teamId,
+              installedIdentity.bundleId.caseInsensitiveCompare(downloadedIdentity.bundleId) == .orderedSame else {
+            throw InstallError.teamIdMismatch
+        }
+        guard verifySignedBundle(
+            at: appPath,
+            expectedBundleId: installedIdentity.bundleId,
+            expectedTeamId: installedIdentity.teamId
+        ) else {
             throw InstallError.signatureInvalid
         }
 
-        // Team ID 一致性校验：下载应用必须与当前已安装应用属于同一开发者
-        guard let installedTeamId = extractTeamId(from: Bundle.main.bundleURL),
-              let downloadedTeamId = extractTeamId(from: appPath),
-              installedTeamId == downloadedTeamId else {
-            throw InstallError.teamIdMismatch
+        let targetApp = Bundle.main.bundleURL
+        let parentDir = targetApp.deletingLastPathComponent()
+        guard !targetApp.path.contains("/AppTranslocation/"),
+              FileManager.default.isWritableFile(atPath: parentDir.path) else {
+            throw InstallError.targetNotWritable
         }
 
         let updateDir = appPath.deletingLastPathComponent()
-        let script = makeInstallScript(appPath: appPath)
+        let script = makeInstallScript(appPath: appPath, targetApp: targetApp)
 
         let scriptPath = updateDir.appendingPathComponent("install.sh").path
         do {
             try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
         } catch {
             throw InstallError.scriptCreationFailed
         }
-
-        chmod(scriptPath)
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -99,55 +136,58 @@ enum UpdateInstaller {
         }
     }
 
-    /// 从 codesign -d --verbose=4 的 stderr 文本解析 TeamIdentifier（供单元测试）。
-    /// 空值/纯空白返回 nil：若返回标签串 "TeamIdentifier"，双空比较（installed == downloaded）
-    /// 会对两个都未签名/解析失败的应用误报匹配，绕过 TeamId 校验
-    static func parseTeamId(fromOutput output: String) -> String? {
-        guard let teamId = output.split(separator: "\n")
-            .first(where: { $0.contains("TeamIdentifier=") })?
-            .split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            .last?
-            .trimmingCharacters(in: .whitespaces),
-            !teamId.isEmpty else {
+    static func extractSignedIdentity(from appURL: URL) -> (bundleId: String, teamId: String)? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let code = staticCode else {
             return nil
         }
-        // ad-hoc 签名输出 "not set"：两个 ad-hoc 应用会双空比较误报匹配，绕过 TeamId 校验
-        if teamId.caseInsensitiveCompare("not set") == .orderedSame {
+        var infoCF: CFDictionary?
+        let status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF)
+        guard status == errSecSuccess, let info = infoCF as? [String: Any],
+              let bundleId = info[kSecCodeInfoIdentifier as String] as? String, !bundleId.isEmpty,
+              let teamId = info[kSecCodeInfoTeamIdentifier as String] as? String, !teamId.isEmpty,
+              teamId.caseInsensitiveCompare("not set") != .orderedSame else {
+            return nil
+        }
+        return (bundleId, teamId)
+    }
+
+    static func verifySignedBundle(at appPath: URL, expectedBundleId: String, expectedTeamId: String) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appPath as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return false
+        }
+        let escapedId = expectedBundleId.replacingOccurrences(of: "\"", with: "")
+        let escapedTeam = expectedTeamId.replacingOccurrences(of: "\"", with: "")
+        let reqString = "anchor apple generic and identifier \"\(escapedId)\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"\(escapedTeam)\""
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(reqString as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+              let req = requirement else {
+            return false
+        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate)
+        return SecStaticCodeCheckValidityWithErrors(code, flags, req, nil) == errSecSuccess
+    }
+
+    /// 从 codesign -d --verbose=4 的 stderr 文本严格解析 TeamIdentifier（供单元测试）。
+    /// 仅匹配去除前导空白后以 "TeamIdentifier=" 开头且全输出仅出现一次的行，防止 Executable= 等路径含换行注入伪造行。
+    static func parseTeamId(fromOutput output: String) -> String? {
+        let matchingLines = output.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("TeamIdentifier=") }
+        guard matchingLines.count == 1, let firstMatch = matchingLines.first else {
+            return nil
+        }
+        guard let raw = firstMatch.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).last else {
+            return nil
+        }
+        let teamId = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !teamId.isEmpty,
+              teamId.caseInsensitiveCompare("not set") != .orderedSame else {
             return nil
         }
         return teamId
-    }
-
-    /// 通过 codesign -d --verbose=4 提取应用的 TeamIdentifier（信息输出在 stderr）
-    private static func extractTeamId(from appURL: URL) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        process.arguments = ["-d", "--verbose=4", appURL.path]
-        process.standardOutput = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardError = pipe
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        // codesign -d 可能以非零状态退出，但签名信息仍会写入 stderr，无需依赖退出码
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        guard let output = String(data: data, encoding: .utf8) else { return nil }
-        return parseTeamId(fromOutput: output)
-    }
-
-    private static func chmod(_ path: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/chmod")
-        proc.arguments = ["+x", path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
     }
 }

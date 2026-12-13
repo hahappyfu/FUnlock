@@ -12,11 +12,11 @@ enum ChartMode: String, CaseIterable {
     case slope  = "stats_chart_slope"
 }
 
-/// 等距降采样：样本数超过 maxPoints 时按等距索引取样
+/// 等距降采样：样本数超过 maxPoints 时按等距索引取样，保证首尾样本都保留
 fileprivate func downsampleForChart(_ samples: [SignalSample], maxPoints: Int = 120) -> [SignalSample] {
-    guard samples.count > maxPoints else { return samples }
-    let step = Double(samples.count) / Double(maxPoints)
-    return (0..<maxPoints).map { samples[min(samples.count - 1, Int(Double($0) * step))] }
+    guard samples.count > maxPoints, maxPoints > 1 else { return samples }
+    let step = Double(samples.count - 1) / Double(maxPoints - 1)
+    return (0..<maxPoints).map { samples[min(samples.count - 1, Int((Double($0) * step).rounded()))] }
 }
 
 /// X 轴刻度间隔：按数据窗口跨度自适应，避免标签拥挤重叠（两张图共用，供单测）
@@ -32,7 +32,6 @@ func chartXStride(for samples: [SignalSample]) -> (unit: Calendar.Component, cou
 
 // MARK: - 信号曲线图
 
-@available(macOS 13.0, *)
 struct SignalChartView: View {
     let samples: [SignalSample]
     let unlockThreshold: Double
@@ -45,30 +44,30 @@ struct SignalChartView: View {
 
     var body: some View {
         Chart {
-            RuleMark(y: .value("解锁阈值", unlockThreshold))
-                .foregroundStyle(.green.opacity(0.3))
+            RuleMark(y: .value(t("unlock"), unlockThreshold))
+                .foregroundStyle(.green.opacity(0.45))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 .annotation(position: .trailing, spacing: 2) {
-                    Text("解锁 \(Int(unlockThreshold))")
+                    Text("\(t("unlock")) \(Int(unlockThreshold))")
                         .font(.caption2)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(.secondary)
                 }
-            RuleMark(y: .value("锁定阈值", lockThreshold))
-                .foregroundStyle(.orange.opacity(0.3))
+            RuleMark(y: .value(t("lock"), lockThreshold))
+                .foregroundStyle(.orange.opacity(0.45))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 .annotation(position: .trailing, spacing: 2) {
-                    Text("锁定 \(Int(lockThreshold))")
+                    Text("\(t("lock")) \(Int(lockThreshold))")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
                 }
 
             let plotted = downsampleForChart(samples)
 
             ForEach(plotted) { sample in
                 LineMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("Raw RSSI", sample.rawRSSI),
-                    series: .value("类型", "Raw")
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_raw_rssi"), sample.rawRSSI),
+                    series: .value(t("chart_series_type"), t("chart_raw_rssi"))
                 )
                 .foregroundStyle(.gray.opacity(0.3))
                 .interpolationMethod(.catmullRom)
@@ -77,9 +76,9 @@ struct SignalChartView: View {
 
             ForEach(plotted) { sample in
                 AreaMark(
-                    x: .value("时间", sample.timestamp),
-                    yStart: .value("基线", -100),
-                    yEnd: .value("Kalman", sample.kalmanEstimate)
+                    x: .value(t("chart_time"), sample.timestamp),
+                    yStart: .value(t("chart_baseline"), -100),
+                    yEnd: .value(t("chart_kalman"), sample.kalmanEstimate)
                 )
                 .foregroundStyle(
                     LinearGradient(
@@ -93,9 +92,9 @@ struct SignalChartView: View {
 
             ForEach(plotted) { sample in
                 LineMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("Kalman", sample.kalmanEstimate),
-                    series: .value("类型", "Kalman")
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_kalman"), sample.kalmanEstimate),
+                    series: .value(t("chart_series_type"), t("chart_kalman"))
                 )
                 .foregroundStyle(Color.accentColor)
                 .interpolationMethod(.catmullRom)
@@ -104,9 +103,9 @@ struct SignalChartView: View {
 
             ForEach(plotted) { sample in
                 LineMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("Effective", sample.effectiveRSSI),
-                    series: .value("类型", "Effective")
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_effective"), sample.effectiveRSSI),
+                    series: .value(t("chart_series_type"), t("chart_effective"))
                 )
                 .foregroundStyle(.purple.opacity(0.6))
                 .interpolationMethod(.catmullRom)
@@ -115,21 +114,21 @@ struct SignalChartView: View {
 
             ForEach(samples.filter { $0.isAnomalous }) { sample in
                 PointMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("Raw RSSI", sample.rawRSSI)
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_raw_rssi"), sample.rawRSSI)
                 )
                 .foregroundStyle(.red)
                 .symbolSize(30)
             }
 
             ForEach(samples.filter { $0.event != nil }) { sample in
-                RuleMark(x: .value("事件", sample.timestamp))
+                RuleMark(x: .value(t("chart_event"), sample.timestamp))
                     .foregroundStyle(sample.isUnlockEvent ? .green : .orange)
                     .lineStyle(StrokeStyle(lineWidth: 1.5))
                     .annotation(position: .top, spacing: 4) {
                         Image(systemName: sample.isUnlockEvent ? "lock.open.fill" : "lock.fill")
                             .font(.caption2)
-                            .foregroundColor(sample.isUnlockEvent ? .green : .orange)
+                            .foregroundStyle(sample.isUnlockEvent ? .green : .orange)
                     }
             }
         }
@@ -157,7 +156,6 @@ struct SignalChartView: View {
 
 // MARK: - 斜率变化图
 
-@available(macOS 13.0, *)
 struct SlopeChartView: View {
     let samples: [SignalSample]
 
@@ -167,13 +165,13 @@ struct SlopeChartView: View {
 
     var body: some View {
         Chart {
-            RuleMark(y: .value("零线", 0))
+            RuleMark(y: .value(t("chart_zero_line"), 0))
                 .foregroundStyle(.secondary.opacity(0.3))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-            RuleMark(y: .value("上升阈值", 2.0))
+            RuleMark(y: .value(t("chart_rise_threshold"), 2.0))
                 .foregroundStyle(.green.opacity(0.2))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-            RuleMark(y: .value("下降阈值", -2.0))
+            RuleMark(y: .value(t("chart_drop_threshold"), -2.0))
                 .foregroundStyle(.red.opacity(0.2))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
 
@@ -181,22 +179,18 @@ struct SlopeChartView: View {
 
             ForEach(plotted) { sample in
                 AreaMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("斜率", sample.slope)
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_slope"), sample.slope)
                 )
-                .foregroundStyle(
-                    sample.slope > 0
-                        ? .green.opacity(0.15)
-                        : .red.opacity(0.15)
-                )
+                .foregroundStyle(sample.slope >= 0 ? Color.green.opacity(0.25) : Color.red.opacity(0.25))
             }
 
             ForEach(plotted) { sample in
                 LineMark(
-                    x: .value("时间", sample.timestamp),
-                    y: .value("斜率", sample.slope)
+                    x: .value(t("chart_time"), sample.timestamp),
+                    y: .value(t("chart_slope"), sample.slope)
                 )
-                .foregroundStyle(.orange)
+                .foregroundStyle(sample.slope >= 0 ? Color.green : Color.red)
                 .interpolationMethod(.catmullRom)
                 .lineStyle(StrokeStyle(lineWidth: 1.5))
             }

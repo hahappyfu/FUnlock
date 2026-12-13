@@ -75,22 +75,36 @@ final class BarkNotifier: @unchecked Sendable {
         return s
     }
 
-    /// 服务器地址校验：留空走官方默认；填写则必须 https://（忽略大小写）
+    /// 服务器地址严格校验：留空走官方默认；填写则必须通过 URLComponents（https、非空 host、无 userinfo/query/fragment）
     static func isValidServer(_ raw: String) -> Bool {
         let s = normalizeServer(raw)
-        return s.isEmpty || s.lowercased().hasPrefix("https://")
+        if s.isEmpty { return true }
+        return validatedHTTPSComponents(s) != nil
+    }
+
+    private static func validatedHTTPSComponents(_ base: String) -> URLComponents? {
+        guard let comps = URLComponents(string: base),
+              comps.scheme?.lowercased() == "https",
+              let host = comps.host, !host.isEmpty,
+              comps.user == nil, comps.password == nil,
+              comps.query == nil, comps.fragment == nil else {
+            return nil
+        }
+        return comps
     }
 
     static func normalizeKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let keyPathAllowedCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
     static func buildURL(server: String, key: String) -> URL? {
         let base = normalizeServer(server)
-        guard !base.isEmpty, !key.isEmpty else { return nil }
-        // 明文 http 会泄漏推送 Key：只接受 https（忽略大小写）
-        guard base.lowercased().hasPrefix("https://") else { return nil }
-        let encoded = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? key
+        let cleanKey = normalizeKey(key)
+        guard !base.isEmpty, !cleanKey.isEmpty else { return nil }
+        guard validatedHTTPSComponents(base) != nil else { return nil }
+        let encoded = cleanKey.addingPercentEncoding(withAllowedCharacters: keyPathAllowedCharacters) ?? cleanKey
         return URL(string: base + "/" + encoded)
     }
 
@@ -212,12 +226,15 @@ final class BarkNotifier: @unchecked Sendable {
         }
         let semaphore = DispatchSemaphore(value: 0)
         let resultBox = HTTPResultBox()
-        URLSession.shared.dataTask(with: request) { data, response, _ in
+        let task = URLSession.shared.dataTask(with: request) { data, response, _ in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             resultBox.set((status, data ?? Data()))
             semaphore.signal()
-        }.resume()
-        semaphore.wait()
+        }
+        task.resume()
+        if semaphore.wait(timeout: .now() + 20) == .timedOut {
+            task.cancel()
+        }
         return resultBox.get()
     }
 }

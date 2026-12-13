@@ -6,6 +6,17 @@ import AppKit
 @MainActor
 final class UATVisualTests: XCTestCase {
     func testCaptureAllScreenshots() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["FUNLOCK_CAPTURE_UAT"] == "1",
+            "截图用例仅手动执行：设置 FUNLOCK_CAPTURE_UAT=1 后运行"
+        )
+        let snapshot = ConfigKeySnapshot(keys: ["enabled", "pauseMode", "pauseUntil", "hasCompletedOnboarding"])
+        defer { snapshot.restore() }
+        ConfigStore.shared.set(true, forKey: "enabled")
+        ConfigStore.shared.set(true, forKey: "hasCompletedOnboarding")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseMode")
+        ConfigStore.shared.defaults.removeObject(forKey: "pauseUntil")
+
         let fun = FUn()
         let manager = FUnManager(fun: fun)
         manager.monitoredDeviceName = "Apple Watch Series 7"
@@ -13,12 +24,20 @@ final class UATVisualTests: XCTestCase {
         let outputDir = "/tmp/uat_screenshots"
         try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
 
-        // 1. Capture MenuBarPopoverView
-        let popoverView = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in })
+        // 1. Capture MenuBarPopoverView (no signal & dark mode)
+        let popoverView = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in }, visibility: PopoverVisibilityModel())
             .frame(width: MenuBarPopoverView.preferredWidth)
+            .background(Color(nsColor: .windowBackgroundColor))
         saveView(view: popoverView, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380), to: "\(outputDir)/00_menubar_popover.png")
 
-        // 2. Capture all 4 tabs of MainWindowView
+        let dark = NSAppearance(named: .darkAqua)
+        let darkPopover = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in }, visibility: PopoverVisibilityModel())
+            .frame(width: MenuBarPopoverView.preferredWidth)
+            .background(Color(nsColor: .windowBackgroundColor))
+        saveView(view: darkPopover, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380),
+                 to: "\(outputDir)/06_popover_dark.png", appearance: dark)
+
+        // 2. Capture all 4 tabs of MainWindowView at native window dimensions (no-signal baseline)
         let tabs: [(MenuTab, String)] = [
             (.overview, "01_overview"),
             (.behavior, "02_behavior"),
@@ -28,21 +47,41 @@ final class UATVisualTests: XCTestCase {
 
         for (tab, filename) in tabs {
             let mainView = MainWindowView(manager: manager, fun: fun, initialTab: tab)
-                .frame(width: 660, height: 580)
-            saveView(view: mainView, size: NSSize(width: 660, height: 580), to: "\(outputDir)/\(filename).png")
+                .frame(width: 780, height: 620)
+            saveView(view: mainView, size: NSSize(width: 780, height: 620), to: "\(outputDir)/\(filename).png")
         }
 
-        // 3. Dark mode spot checks（Light + Dark 双态实测）
-        let dark = NSAppearance(named: .darkAqua)
         let darkOverview = MainWindowView(manager: manager, fun: fun, initialTab: .overview)
-            .frame(width: 660, height: 580)
-        saveView(view: darkOverview, size: NSSize(width: 660, height: 580),
+            .frame(width: 780, height: 620)
+        saveView(view: darkOverview, size: NSSize(width: 780, height: 620),
                  to: "\(outputDir)/05_overview_dark.png", appearance: dark)
 
-        let darkPopover = MenuBarPopoverView(manager: manager, fun: fun, onAction: { _ in })
+        // 3. Connected + active RSSI captures (Light + Dark + Paused)
+        let connectedFun = FUn()
+        let connectedManager = FUnManager(fun: connectedFun)
+        connectedManager.monitoredDeviceName = "Apple Watch Series 7"
+        connectedManager.updateConnected(true)
+        connectedManager.rssi = -56
+        connectedFun.updateSmoothedRSSIForTesting(-56)
+
+        let connectedPopover = MenuBarPopoverView(manager: connectedManager, fun: connectedFun, onAction: { _ in }, visibility: PopoverVisibilityModel())
             .frame(width: MenuBarPopoverView.preferredWidth)
-        saveView(view: darkPopover, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380),
-                 to: "\(outputDir)/06_popover_dark.png", appearance: dark)
+            .background(Color(nsColor: .windowBackgroundColor))
+        saveView(view: connectedPopover, size: NSSize(width: MenuBarPopoverView.preferredWidth, height: 380), to: "\(outputDir)/00b_menubar_popover_connected.png")
+
+        let connectedOverview = MainWindowView(manager: connectedManager, fun: connectedFun, initialTab: .overview)
+            .frame(width: 780, height: 620)
+        saveView(view: connectedOverview, size: NSSize(width: 780, height: 620), to: "\(outputDir)/01b_overview_connected.png")
+
+        let darkConnectedOverview = MainWindowView(manager: connectedManager, fun: connectedFun, initialTab: .overview)
+            .frame(width: 780, height: 620)
+        saveView(view: darkConnectedOverview, size: NSSize(width: 780, height: 620), to: "\(outputDir)/05b_overview_dark_connected.png", appearance: dark)
+
+        connectedManager.pauseTemporarily(.hour)
+        let pausedOverview = MainWindowView(manager: connectedManager, fun: connectedFun, initialTab: .overview)
+            .frame(width: 780, height: 620)
+        saveView(view: pausedOverview, size: NSSize(width: 780, height: 620), to: "\(outputDir)/01c_overview_paused.png")
+        connectedManager.resumeFromPause()
     }
 
     func testMenuBarPopoverWidthConsistentAt304AndPauseChangesHeightOnly() {
@@ -60,7 +99,8 @@ final class UATVisualTests: XCTestCase {
         let hosting = NSHostingController(rootView: MenuBarPopoverView(
             manager: manager,
             fun: fun,
-            onAction: { _ in }
+            onAction: { _ in },
+            visibility: PopoverVisibilityModel()
         ))
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: NSSize(width: 304, height: 380)),
@@ -126,12 +166,25 @@ final class UATVisualTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
 
         let targetView = hosting.view
-        if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
-            targetView.cacheDisplay(in: targetView.bounds, to: rep)
-            if let png = rep.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: path))
-                print("[UAT] Successfully wrote: \(path)")
-            }
+        guard let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) else {
+            XCTFail("bitmap rep unavailable for \(path)")
+            window.orderOut(nil)
+            return
+        }
+        targetView.cacheDisplay(in: targetView.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            XCTFail("PNG encoding failed for \(path)")
+            window.orderOut(nil)
+            return
+        }
+        XCTAssertFalse(png.isEmpty, "\(path) 渲染结果不得为空")
+        do {
+            try png.write(to: URL(fileURLWithPath: path))
+            let written = try Data(contentsOf: URL(fileURLWithPath: path))
+            XCTAssertFalse(written.isEmpty, "\(path) 落盘文件不得为空")
+            print("[UAT] Successfully wrote: \(path) (\(written.count) bytes)")
+        } catch {
+            XCTFail("Failed to write \(path): \(error)")
         }
         window.orderOut(nil)
     }

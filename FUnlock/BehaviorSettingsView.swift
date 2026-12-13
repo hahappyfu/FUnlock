@@ -4,6 +4,7 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
+import FUnlockUI
 
 struct BehaviorSettingsView: View {
     @AppStorage("enabled", store: ConfigStore.shared.defaults) private var enabled = true
@@ -20,16 +21,18 @@ struct BehaviorSettingsView: View {
     var body: some View {
         Form {
             Section {
-                toggleRow(t("enable"), t("enable_desc"), $enabled)
-                    .onChange(of: enabled) { _, isOn in
-                        // 手动重新开启总开关：同步清除临时暂停
-                        if isOn { (NSApp.delegate as? AppDelegate)?.manager?.resumeFromPause() }
-                    }
-                toggleRow(t("launch_at_login"), t("launch_at_login_desc"), $launchAtLogin) { value in
+                SettingToggleRow(title: t("enable"), subtitle: t("enable_desc"), isOn: $enabled) { isOn in
+                    // 手动重新开启总开关：同步清除临时暂停
+                    if isOn { (NSApp.delegate as? AppDelegate)?.manager?.resumeFromPause() }
+                }
+                SettingToggleRow(title: t("launch_at_login"), subtitle: t("launch_at_login_desc"), isOn: $launchAtLogin) { value in
                     syncLaunchAtLogin(value)
                 }
-                toggleRow(t("keep_alive_while_present"), t("keep_alive_while_present_desc"),
-                          $keepAliveWhilePresent)
+                SettingToggleRow(
+                    title: t("keep_alive_while_present"),
+                    subtitle: t("keep_alive_while_present_desc"),
+                    isOn: $keepAliveWhilePresent
+                )
                 Button(t("menu_change_password"), systemImage: "key") {
                     // 复用 AppDelegate 既有改密弹窗逻辑
                     (NSApp.delegate as? AppDelegate)?.changePassword()
@@ -40,59 +43,36 @@ struct BehaviorSettingsView: View {
             }
 
             Section {
-                toggleRow(t("wake_on_proximity"), t("wake_on_proximity_desc"), $wakeOnProximity)
-                toggleRow(t("wake_without_unlock"), t("wake_without_unlock_desc"), $wakeWithoutUnlocking)
-                toggleRow(t("use_screensaver"), t("use_screensaver_desc"), $useScreensaver)
-                toggleRow(t("prefer_native_watch_unlock"), t("prefer_native_watch_unlock_desc"),
-                          $preferNativeWatchUnlock)
+                SettingToggleRow(title: t("wake_on_proximity"), subtitle: t("wake_on_proximity_desc"), isOn: $wakeOnProximity)
+                SettingToggleRow(title: t("wake_without_unlock"), subtitle: t("wake_without_unlock_desc"), isOn: $wakeWithoutUnlocking)
+                SettingToggleRow(title: t("use_screensaver"), subtitle: t("use_screensaver_desc"), isOn: $useScreensaver)
+                SettingToggleRow(
+                    title: t("prefer_native_watch_unlock"),
+                    subtitle: t("prefer_native_watch_unlock_desc"),
+                    isOn: $preferNativeWatchUnlock
+                )
             } header: {
                 Text(t("settings_section_proximity"))
             }
 
             Section {
-                toggleRow(t("pause_on_lock"), t("pause_on_lock_desc"), $pauseItunes)
-                toggleRow(t("sleep_display_on_lock"), t("sleep_display_on_lock_desc"), $sleepDisplay)
-                toggleRow(t("defer_lock_on_input"), t("defer_lock_on_input_desc"), $lockOnIdle)
+                SettingToggleRow(title: t("pause_on_lock"), subtitle: t("pause_on_lock_desc"), isOn: $pauseItunes)
+                SettingToggleRow(title: t("sleep_display_on_lock"), subtitle: t("sleep_display_on_lock_desc"), isOn: $sleepDisplay)
+                SettingToggleRow(title: t("defer_lock_on_input"), subtitle: t("defer_lock_on_input_desc"), isOn: $lockOnIdle)
             } header: {
                 Text(t("settings_section_locking"))
             }
 
             Section {
-                Text(t("settings_intruded_hint"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 IMSettingsCard()
-                Divider()
                 BarkSettingsCard()
             } header: {
                 Text(t("settings_section_notifications"))
+            } footer: {
+                Text(t("settings_intruded_hint"))
             }
         }
         .formStyle(.grouped)
-    }
-
-    // MARK: - 行
-
-    private func toggleRow(_ title: String, _ subtitle: String,
-                           _ isOn: Binding<Bool>,
-                           onChange: ((Bool) -> Void)? = nil) -> some View {
-        Toggle(isOn: Binding(
-            get: { isOn.wrappedValue },
-            set: { newValue in
-                isOn.wrappedValue = newValue
-                onChange?(newValue)
-            }
-        )) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .toggleStyle(.switch)
     }
 
     // MARK: - 开机自启
@@ -103,6 +83,8 @@ struct BehaviorSettingsView: View {
             else { try SMAppService.mainApp.unregister() }
         } catch {
             AppLog.error(.app, "smAppServiceFailed", [("error", "\(error)")])
+            // 注册失败时回滚 UI 开关，避免显示与系统状态不一致
+            launchAtLogin = SMAppService.mainApp.status == .enabled
         }
     }
 }

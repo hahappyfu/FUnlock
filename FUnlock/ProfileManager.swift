@@ -159,35 +159,62 @@ final class ProfileManager {
     /// 解析 JSON 并合并进现有配置：
     /// 同 id 覆盖（updated）；id == "default" 跳过保护（skipped）；新 id 追加（added）。
     /// 解析失败返回 nil；成功则持久化并返回统计。
+    /// 清洗导入或加载的 Profile 列表（钳位 RSSI、保证 lock < unlock，且确保 default 存在）
+    nonisolated static func sanitizeProfiles(_ incoming: [Profile]) -> [Profile] {
+        var result = incoming.prefix(64).map { sanitizeProfile($0) }
+        if !result.contains(where: { $0.id == "default" }) {
+            result.insert(.default, at: 0)
+        }
+        return result
+    }
+
+    nonisolated static func sanitizeProfilesData(_ data: Data) -> Data {
+        guard let decoded = try? JSONDecoder().decode([Profile].self, from: data) else {
+            return data
+        }
+        let cleaned = sanitizeProfiles(decoded)
+        return (try? JSONEncoder().encode(cleaned)) ?? data
+    }
+
+    nonisolated private static func sanitizeProfile(_ p: Profile) -> Profile {
+        var sanitized = p
+        sanitized.name = String(p.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        if sanitized.name.isEmpty { sanitized.name = p.id }
+        if let rawSSID = p.ssid {
+            let trimmedSSID = rawSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+            sanitized.ssid = trimmedSSID.isEmpty ? nil : trimmedSSID
+        }
+        if p.unlockRSSI == SignalHysteresisEngine.unlockDisabled {
+            sanitized.unlockRSSI = p.unlockRSSI
+        } else {
+            sanitized.unlockRSSI = SignalHysteresisEngine.clampRSSI(p.unlockRSSI)
+        }
+        if p.lockRSSI == SignalHysteresisEngine.lockDisabled {
+            sanitized.lockRSSI = p.lockRSSI
+        } else if sanitized.unlockRSSI == SignalHysteresisEngine.unlockDisabled {
+            sanitized.lockRSSI = SignalHysteresisEngine.clampRSSI(p.lockRSSI)
+        } else {
+            sanitized.lockRSSI = min(
+                SignalHysteresisEngine.clampRSSI(p.lockRSSI),
+                sanitized.unlockRSSI - 1
+            )
+        }
+        return sanitized
+    }
+
     func importFrom(json: String) -> (added: Int, updated: Int, skipped: Int)? {
-        guard let data = json.data(using: .utf8),
+        guard json.utf8.count <= 1_048_576,
+              let data = json.data(using: .utf8),
               let incoming = try? JSONDecoder().decode([Profile].self, from: data) else {
             return nil
         }
         var added = 0, updated = 0, skipped = 0
-        for p in incoming {
+        for p in incoming.prefix(64) {
             if p.id == "default" {
                 skipped += 1
                 continue
             }
-            // 哨兵豁免：UNLOCK_DISABLED/LOCK_DISABLED 是合法语义值，不参与钳制
-            var sanitized = p
-            if p.unlockRSSI == SignalHysteresisEngine.unlockDisabled {
-                sanitized.unlockRSSI = p.unlockRSSI
-            } else {
-                sanitized.unlockRSSI = SignalHysteresisEngine.clampRSSI(p.unlockRSSI)
-            }
-            if p.lockRSSI == SignalHysteresisEngine.lockDisabled {
-                sanitized.lockRSSI = p.lockRSSI
-            } else {
-                // 有效锁定阈值须严格小于解锁阈值（解锁为哨兵时无法比较，仅钳范围）
-                if sanitized.unlockRSSI == SignalHysteresisEngine.unlockDisabled {
-                    sanitized.lockRSSI = SignalHysteresisEngine.clampRSSI(p.lockRSSI)
-                } else {
-                    sanitized.lockRSSI = min(SignalHysteresisEngine.clampRSSI(p.lockRSSI),
-                                              sanitized.unlockRSSI - 1)
-                }
-            }
+            let sanitized = Self.sanitizeProfile(p)
 
             if let idx = profiles.firstIndex(where: { $0.id == sanitized.id }) {
                 profiles[idx] = sanitized
@@ -213,10 +240,8 @@ final class ProfileManager {
     func load() {
         if let data = ConfigStore.shared.getData(profilesKey),
            let decoded = try? JSONDecoder().decode([Profile].self, from: data) {
-            profiles = decoded
-        }
-        // Ensure default profile exists
-        if !profiles.contains(where: { $0.id == "default" }) {
+            profiles = Self.sanitizeProfiles(decoded)
+        } else if !profiles.contains(where: { $0.id == "default" }) {
             profiles.insert(.default, at: 0)
         }
         activeProfileID = ConfigStore.shared.string(forKey: activeKey) ?? "default"
@@ -268,10 +293,21 @@ final class ProfileAutoSwitcher {
         manualOverride = true
     }
 
+    /// 配置界面修改 Wi-Fi 绑定或删除配置后立即按当前 SSID 重新对账
+    func reconcileCurrentSSID() {
+        manualOverride = false
+        handleSSIDChange(WiFiMonitor.shared.currentSSID)
+    }
+
     func handleSSIDChange(_ ssid: String?) {
         guard let manager else { return }
-        // nil / 未授权定位：不匹配任何绑定，保持当前档位
-        guard let ssid, !ssid.isEmpty else { return }
+        // nil / 断开 Wi-Fi / 未授权定位：清 lastSSID 并释放网络自动暂停，防止断网粘滞
+        guard let ssid, !ssid.isEmpty else {
+            lastSSID = nil
+            manualOverride = false
+            releaseNetworkPause()
+            return
+        }
 
         if ssid != lastSSID {
             lastSSID = ssid
@@ -300,18 +336,17 @@ final class ProfileAutoSwitcher {
     // MARK: - 旧引擎暂停门控的运行时传输
 
     private func engageNetworkPause(ssid: String) {
-        if pauseBackup == nil {
-            pauseBackup = (ConfigStore.shared.bool(forKey: "pauseOnWiFi", default: false),
-                           ConfigStore.shared.string(forKey: "pauseOnWiFiSSID") ?? "")
-        }
         ConfigStore.shared.set(true, forKey: "pauseOnWiFi")
         ConfigStore.shared.set(ssid, forKey: "pauseOnWiFiSSID")
     }
 
     private func releaseNetworkPause() {
-        guard let backup = pauseBackup else { return }
-        ConfigStore.shared.set(backup.enabled, forKey: "pauseOnWiFi")
-        ConfigStore.shared.set(backup.ssid, forKey: "pauseOnWiFiSSID")
         pauseBackup = nil
+        if ConfigStore.shared.bool(forKey: "pauseOnWiFi", default: false) {
+            ConfigStore.shared.set(false, forKey: "pauseOnWiFi")
+        }
+        if !(ConfigStore.shared.string(forKey: "pauseOnWiFiSSID") ?? "").isEmpty {
+            ConfigStore.shared.set("", forKey: "pauseOnWiFiSSID")
+        }
     }
 }

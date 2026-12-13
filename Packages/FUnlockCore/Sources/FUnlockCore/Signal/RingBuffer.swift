@@ -10,6 +10,7 @@ public struct RingBuffer<T> {
     public let capacity: Int
 
     public init(capacity: Int) {
+        precondition(capacity > 0, "RingBuffer capacity must be positive")
         self.capacity = capacity
         self.buffer = [T?](repeating: nil, count: capacity)
     }
